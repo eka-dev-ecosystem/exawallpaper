@@ -274,23 +274,43 @@ public class WallpaperWindowService
                                          NativeMethods.IsWindow(_desktopParent) &&
                                          NativeMethods.GetParent(h) == _desktopParent;
 
-                    if (isWin && isParentValid)
-                    {
-                        IntPtr pos = (_insertAfter != IntPtr.Zero && NativeMethods.IsWindow(_insertAfter))
-                            ? _insertAfter
-                            : new IntPtr(NativeMethods.HWND_BOTTOM);
-
-                        NativeMethods.SetWindowPos(
-                            h,
-                            pos,
-                            0, 0, 0, 0,
-                            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
-                    }
-                    else
+                    if (!isWin || !isParentValid)
                     {
                         Log($"_zOrderTimer removing invalid/detached handle 0x{h.ToInt64():X} (isWin={isWin}, isParentValid={isParentValid})");
                         _attachedHandles.RemoveAt(i);
                         lostHandle = true;
+                    }
+                }
+
+                // Chain Z-order sequentially behind SHELLDLL_DefView and only touch SetWindowPos when out of order
+                // so multi-monitor windows never swap Z-order or force DWM recomposition every 2 seconds.
+                if (!lostHandle && _attachedHandles.Count > 0)
+                {
+                    IntPtr expectedPrev = (_insertAfter != IntPtr.Zero && NativeMethods.IsWindow(_insertAfter))
+                        ? _insertAfter
+                        : IntPtr.Zero;
+
+                    for (int i = 0; i < _attachedHandles.Count; i++)
+                    {
+                        IntPtr h = _attachedHandles[i];
+                        bool alreadyInPlace = expectedPrev != IntPtr.Zero
+                            ? NativeMethods.GetWindow(expectedPrev, NativeMethods.GW_HWNDNEXT) == h
+                            : NativeMethods.GetWindow(h, NativeMethods.GW_HWNDNEXT) == IntPtr.Zero;
+
+                        if (!alreadyInPlace)
+                        {
+                            IntPtr targetAfter = expectedPrev != IntPtr.Zero
+                                ? expectedPrev
+                                : new IntPtr(NativeMethods.HWND_BOTTOM);
+
+                            NativeMethods.SetWindowPos(
+                                h,
+                                targetAfter,
+                                0, 0, 0, 0,
+                                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER | NativeMethods.SWP_NOCOPYBITS);
+                        }
+
+                        expectedPrev = h;
                     }
                 }
             }
@@ -311,20 +331,23 @@ public class WallpaperWindowService
 
             if (_desktopParent != IntPtr.Zero)
             {
-                IntPtr w = NativeMethods.FindWindowEx(_desktopParent, IntPtr.Zero, "WorkerW", null);
-                if (w != IntPtr.Zero && NativeMethods.IsWindow(w) && NativeMethods.IsWindowVisible(w))
+                IntPtr w = IntPtr.Zero;
+                while ((w = NativeMethods.FindWindowEx(_desktopParent, w, "WorkerW", null)) != IntPtr.Zero)
                 {
-                    bool isParentOfAny = false;
-                    lock (_handleLock)
+                    if (NativeMethods.IsWindow(w) && NativeMethods.IsWindowVisible(w))
                     {
-                        foreach (var h in _attachedHandles)
+                        bool isParentOfAny = false;
+                        lock (_handleLock)
                         {
-                            if (NativeMethods.GetParent(h) == w) { isParentOfAny = true; break; }
+                            foreach (var h in _attachedHandles)
+                            {
+                                if (NativeMethods.GetParent(h) == w) { isParentOfAny = true; break; }
+                            }
                         }
-                    }
-                    if (!isParentOfAny)
-                    {
-                        NativeMethods.ShowWindow(w, NativeMethods.SW_HIDE);
+                        if (!isParentOfAny)
+                        {
+                            NativeMethods.ShowWindow(w, NativeMethods.SW_HIDE);
+                        }
                     }
                 }
             }

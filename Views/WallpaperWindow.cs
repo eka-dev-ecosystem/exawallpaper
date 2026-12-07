@@ -13,6 +13,9 @@ namespace ExaWallpaper.Views;
 
 public class WallpaperWindow : IDisposable
 {
+    private static readonly object _envLock = new();
+    private static Task<CoreWebView2Environment>? _sharedEnvTask;
+
     private readonly Form _form;
     private readonly WebView2 _webView;
     private bool _isMuted = true;
@@ -58,19 +61,25 @@ public class WallpaperWindow : IDisposable
     {
         public TransparentForm()
         {
-            SetStyle(ControlStyles.Selectable, false);
+            SetStyle(ControlStyles.Selectable | ControlStyles.ResizeRedraw, false);
+            SetStyle(ControlStyles.Opaque | ControlStyles.AllPaintingInWmPaint, true);
             TabStop = false;
         }
 
         protected override bool ShowWithoutActivation => true;
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            // Prevent GDI black background erase flashes over WebView2 video surface
+        }
 
         protected override CreateParams CreateParams
         {
             get
             {
                 CreateParams cp = base.CreateParams;
-                cp.ExStyle |= (int)(NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE | NativeMethods.WS_EX_TRANSPARENT);
-                cp.ExStyle &= ~(int)(NativeMethods.WS_EX_APPWINDOW | NativeMethods.WS_EX_CONTROLPARENT);
+                cp.ExStyle |= (int)(NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE);
+                cp.ExStyle &= ~(int)(NativeMethods.WS_EX_APPWINDOW | NativeMethods.WS_EX_CONTROLPARENT | NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_LAYERED);
                 return cp;
             }
         }
@@ -85,6 +94,11 @@ public class WallpaperWindow : IDisposable
             if (m.Msg == NativeMethods.WM_MOUSEACTIVATE)
             {
                 m.Result = (IntPtr)NativeMethods.MA_NOACTIVATE;
+                return;
+            }
+            if (m.Msg == NativeMethods.WM_ERASEBKGND)
+            {
+                m.Result = (IntPtr)1;
                 return;
             }
             if (m.Msg == NativeMethods.WM_ACTIVATE && (m.WParam.ToInt64() & 0xFFFF) != 0)
@@ -104,7 +118,7 @@ public class WallpaperWindow : IDisposable
             if (m.Msg == NativeMethods.WM_WINDOWPOSCHANGING && m.LParam != IntPtr.Zero)
             {
                 var pos = Marshal.PtrToStructure<NativeMethods.WINDOWPOS>(m.LParam);
-                pos.flags |= NativeMethods.SWP_NOACTIVATE;
+                pos.flags |= NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOCOPYBITS;
                 Marshal.StructureToPtr(pos, m.LParam, false);
             }
             base.WndProc(ref m);
@@ -153,8 +167,8 @@ public class WallpaperWindow : IDisposable
             NativeMethods.SetWindowLongPtr(hWnd, NativeMethods.GWL_STYLE, new IntPtr(style));
 
             long exStyle = NativeMethods.GetWindowLongPtr(hWnd, NativeMethods.GWL_EXSTYLE).ToInt64();
-            exStyle |= (NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE | NativeMethods.WS_EX_TRANSPARENT);
-            exStyle &= ~(long)(NativeMethods.WS_EX_APPWINDOW | NativeMethods.WS_EX_CONTROLPARENT | NativeMethods.WS_EX_LAYERED);
+            exStyle |= (NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE);
+            exStyle &= ~(long)(NativeMethods.WS_EX_APPWINDOW | NativeMethods.WS_EX_CONTROLPARENT | NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_LAYERED);
             NativeMethods.SetWindowLongPtr(hWnd, NativeMethods.GWL_EXSTYLE, new IntPtr(exStyle));
 
             // 2. SetParent to desktop container (Progman on Win11, WorkerW on Win10) while still hidden
@@ -195,17 +209,29 @@ public class WallpaperWindow : IDisposable
         _ = InitializeWebViewAsync();
     }
 
+    private static Task<CoreWebView2Environment> GetSharedEnvironmentAsync()
+    {
+        lock (_envLock)
+        {
+            if (_sharedEnvTask == null || _sharedEnvTask.IsFaulted || _sharedEnvTask.IsCanceled)
+            {
+                string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                string userDataDir = Path.Combine(appData, "ExaWallpaper", "WebView2Data");
+                Directory.CreateDirectory(userDataDir);
+
+                var options = new CoreWebView2EnvironmentOptions(
+                    "--disable-background-timer-throttling --disable-features=CalculateNativeWinOcclusion --disable-direct-composition-video-overlays --autoplay-policy=no-user-gesture-required");
+                _sharedEnvTask = CoreWebView2Environment.CreateAsync(userDataFolder: userDataDir, options: options);
+            }
+            return _sharedEnvTask;
+        }
+    }
+
     private async Task InitializeWebViewAsync()
     {
         try
         {
-            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-            string userDataDir = Path.Combine(appData, "ExaWallpaper", "WebView2Data");
-            Directory.CreateDirectory(userDataDir);
-
-            var options = new CoreWebView2EnvironmentOptions(
-                "--disable-background-timer-throttling --disable-features=CalculateNativeWinOcclusion --autoplay-policy=no-user-gesture-required");
-            var env = await CoreWebView2Environment.CreateAsync(userDataFolder: userDataDir, options: options);
+            var env = await GetSharedEnvironmentAsync();
             if (_isDisposed || _form.IsDisposed || _webView.IsDisposed) return;
 
             await _webView.EnsureCoreWebView2Async(env);

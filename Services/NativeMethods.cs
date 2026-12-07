@@ -27,6 +27,7 @@ internal static class NativeMethods
     public const int HWND_TOP = 0;
     public const int HWND_BOTTOM = 1;
     public const int HWND_BROADCAST = 0xffff;
+    public const uint GW_HWNDNEXT = 2;
 
     public const int SW_HIDE = 0;
     public const int SW_SHOW = 5;
@@ -34,6 +35,7 @@ internal static class NativeMethods
 
     public const int WM_ACTIVATE = 0x0006;
     public const int WM_SETFOCUS = 0x0007;
+    public const int WM_ERASEBKGND = 0x0014;
     public const int WM_WINDOWPOSCHANGING = 0x0046;
     public const int WM_NCACTIVATE = 0x0086;
     public const int WM_MOUSEACTIVATE = 0x0021;
@@ -55,6 +57,8 @@ internal static class NativeMethods
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_FRAMECHANGED = 0x0020;
     public const uint SWP_SHOWWINDOW = 0x0040;
+    public const uint SWP_NOCOPYBITS = 0x0100;
+    public const uint SWP_NOOWNERZORDER = 0x0200;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct WINDOWPOS
@@ -138,6 +142,9 @@ internal static class NativeMethods
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr GetParent(IntPtr hWnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr SetParent(IntPtr hWndChild, IntPtr hWndNewParent);
