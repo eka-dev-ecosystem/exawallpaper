@@ -24,7 +24,10 @@ public class WallpaperWindow : IDisposable
     private string? _currentVideoPath;
     private bool _isInitialized;
     private bool _isDisposed;
+    private bool _shouldPlay = true;
     private IntPtr _cachedHandle;
+
+    public Rectangle ScreenBounds { get; }
 
     public IntPtr Handle =>
         (!_isDisposed && !_form.IsDisposed && !_form.Disposing && _form.IsHandleCreated)
@@ -127,6 +130,7 @@ public class WallpaperWindow : IDisposable
 
     public WallpaperWindow(IntPtr parentHwnd, IntPtr insertAfterHwnd, int x, int y, int width, int height)
     {
+        ScreenBounds = new Rectangle(x, y, width, height);
         Log($"Creating WallpaperWindow at ({x},{y} {width}x{height}) for parent 0x{parentHwnd.ToInt64():X}");
 
         _form = new TransparentForm
@@ -313,6 +317,8 @@ public class WallpaperWindow : IDisposable
         };
         string mutedAttr = _isMuted ? "muted" : "";
         string volumeStr = _volume.ToString("0.00", CultureInfo.InvariantCulture);
+        string initialPlayAttr = _shouldPlay ? "autoplay" : "";
+        string initialPlayJs = _shouldPlay ? "true" : "false";
 
         string html = $@"<!DOCTYPE html>
 <html>
@@ -330,22 +336,104 @@ public class WallpaperWindow : IDisposable
     user-select: none;
   }}
   video {{
+    position: fixed;
+    inset: 0;
     width: 100%;
     height: 100%;
     object-fit: {objectFit};
     pointer-events: none;
     display: block;
+    z-index: 1;
+  }}
+  #pauseFrame {{
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    opacity: 0;
+    z-index: 2;
   }}
 </style>
 </head>
 <body>
-  <video id='bgvid' src='{videoUrl}' autoplay loop {mutedAttr} playsinline></video>
+  <video id='bgvid' src='{videoUrl}' {initialPlayAttr} loop {mutedAttr} playsinline preload='auto'></video>
+  <canvas id='pauseFrame'></canvas>
   <script>
     const v = document.getElementById('bgvid');
+    const c = document.getElementById('pauseFrame');
+    const ctx = c.getContext('2d', {{ alpha: false }});
+    let desiredPlay = {initialPlayJs};
+
+    function drawCurrentFrame() {{
+      if (!ctx || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return false;
+      const cw = window.innerWidth || 1920;
+      const ch = window.innerHeight || 1080;
+      if (c.width !== cw || c.height !== ch) {{
+        c.width = cw;
+        c.height = ch;
+      }}
+      const vw = v.videoWidth;
+      const vh = v.videoHeight;
+      const fit = v.style.objectFit || '{objectFit}';
+      let dx = 0, dy = 0, dw = cw, dh = ch;
+      if (fit !== 'fill') {{
+        const scale = fit === 'contain' ? Math.min(cw / vw, ch / vh) : Math.max(cw / vw, ch / vh);
+        dw = vw * scale;
+        dh = vh * scale;
+        dx = (cw - dw) * 0.5;
+        dy = (ch - dh) * 0.5;
+      }}
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.drawImage(v, dx, dy, dw, dh);
+      return true;
+    }}
+
+    window.__exaPause = () => {{
+      desiredPlay = false;
+      if (drawCurrentFrame()) {{
+        c.style.opacity = '1';
+      }}
+      if (!v.paused) v.pause();
+    }};
+
+    window.__exaPlay = () => {{
+      desiredPlay = true;
+      const hideOverlay = () => {{
+        if (!desiredPlay) return;
+        c.style.opacity = '0';
+      }};
+      if (v.paused) {{
+        v.play().then(() => {{
+          if (typeof v.requestVideoFrameCallback === 'function') {{
+            v.requestVideoFrameCallback(() => hideOverlay());
+          }} else {{
+            setTimeout(hideOverlay, 60);
+          }}
+        }}).catch(() => {{}});
+      }} else {{
+        hideOverlay();
+      }}
+    }};
+
+    window.__exaRefreshPauseFrame = () => {{
+      if (!desiredPlay && c.style.opacity === '1') {{
+        drawCurrentFrame();
+      }}
+    }};
+
     v.onplay = () => chrome.webview.postMessage('Video started playing');
     v.onerror = () => chrome.webview.postMessage('Video error: ' + (v.error ? v.error.message : 'unknown'));
+    v.onloadeddata = () => {{
+      if (!desiredPlay) {{
+        window.__exaPause();
+      }}
+    }};
     v.volume = {volumeStr};
-    v.play().catch(() => {{}});
+    if (desiredPlay) {{
+      v.play().catch(() => {{}});
+    }}
   </script>
 </body>
 </html>";
@@ -356,19 +444,25 @@ public class WallpaperWindow : IDisposable
 
     public void Play()
     {
+        if (_shouldPlay) return;
+        _shouldPlay = true;
+
         var core = SafeCoreWebView;
         if (core != null)
         {
-            try { core.ExecuteScriptAsync("document.getElementById('bgvid')?.play();"); } catch { }
+            try { core.ExecuteScriptAsync("window.__exaPlay ? window.__exaPlay() : document.getElementById('bgvid')?.play();"); } catch { }
         }
     }
 
     public void Pause()
     {
+        if (!_shouldPlay) return;
+        _shouldPlay = false;
+
         var core = SafeCoreWebView;
         if (core != null)
         {
-            try { core.ExecuteScriptAsync("document.getElementById('bgvid')?.pause();"); } catch { }
+            try { core.ExecuteScriptAsync("window.__exaPause ? window.__exaPause() : document.getElementById('bgvid')?.pause();"); } catch { }
         }
     }
 
@@ -400,7 +494,7 @@ public class WallpaperWindow : IDisposable
         if (core != null)
         {
             string fit = mode switch { "Uniform" => "contain", "Fill" => "fill", _ => "cover" };
-            try { core.ExecuteScriptAsync($"var v=document.getElementById('bgvid'); if(v) v.style.objectFit = '{fit}';"); } catch { }
+            try { core.ExecuteScriptAsync($"var v=document.getElementById('bgvid'); if(v) v.style.objectFit = '{fit}'; if(window.__exaRefreshPauseFrame) window.__exaRefreshPauseFrame();"); } catch { }
         }
     }
 

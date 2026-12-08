@@ -1,4 +1,5 @@
 using System;
+using System.Drawing;
 using System.Text;
 using System.Windows.Forms;
 using System.Windows.Threading;
@@ -9,11 +10,13 @@ public class FullscreenDetectorService
 {
     private readonly DispatcherTimer _timer;
     private bool _lastFullscreenState = false;
+    private Rectangle? _lastCoveredScreenBounds;
     private IntPtr _shellWindow;
     private IntPtr _progmanWindow;
 
     public event Action<bool>? FullscreenStateChanged;
     public bool IsFullscreenAppRunning => _lastFullscreenState;
+    public Rectangle? FullscreenScreenBounds => _lastCoveredScreenBounds;
 
     public FullscreenDetectorService(int checkIntervalMs = 1000)
     {
@@ -42,13 +45,13 @@ public class FullscreenDetectorService
         IntPtr fg = NativeMethods.GetForegroundWindow();
         if (fg == IntPtr.Zero || fg == _shellWindow || fg == _progmanWindow)
         {
-            UpdateState(false);
+            UpdateState(false, null);
             return;
         }
 
         if (NativeMethods.IsIconic(fg) || !NativeMethods.IsWindowVisible(fg))
         {
-            UpdateState(false);
+            UpdateState(false, null);
             return;
         }
 
@@ -56,11 +59,11 @@ public class FullscreenDetectorService
         NativeMethods.GetWindowThreadProcessId(fg, out uint fgPid);
         if (fgPid == Environment.ProcessId)
         {
-            UpdateState(false);
+            UpdateState(false, null);
             return;
         }
 
-        // Filter out Windows Taskbar, Start Menu, and Desktop view windows
+        // Filter out Windows Taskbar, Start Menu, Alt+Tab switcher, and Desktop view windows
         var className = new StringBuilder(256);
         NativeMethods.GetClassName(fg, className, className.Capacity);
         string name = className.ToString();
@@ -71,15 +74,22 @@ public class FullscreenDetectorService
             name == "Progman" ||
             name == "SHELLDLL_DefView" ||
             name == "SysListView32" ||
-            name == "Windows.UI.Core.CoreWindow") // Start menu
+            name == "Windows.UI.Core.CoreWindow" ||
+            name == "XamlExplorerHostIslandWindow" ||
+            name == "TaskSwitcherWnd" ||
+            name == "MultitaskingViewFrame" ||
+            name == "TopLevelWindowForOverflowXamlIsland" ||
+            name == "NotifyIconOverflowWindow" ||
+            name == "Shell_InputSwitchTopLevelWindow" ||
+            name == "ForegroundStaging")
         {
-            UpdateState(false);
+            UpdateState(false, null);
             return;
         }
 
         if (!NativeMethods.GetWindowRect(fg, out NativeMethods.RECT rect))
         {
-            UpdateState(false);
+            UpdateState(false, null);
             return;
         }
 
@@ -93,14 +103,15 @@ public class FullscreenDetectorService
                              rect.Right >= bounds.Right &&
                              rect.Bottom >= bounds.Bottom;
 
-        UpdateState(isFullscreen);
+        UpdateState(isFullscreen, isFullscreen ? bounds : null);
     }
 
-    private void UpdateState(bool isFullscreen)
+    private void UpdateState(bool isFullscreen, Rectangle? coveredBounds)
     {
-        if (isFullscreen != _lastFullscreenState)
+        if (isFullscreen != _lastFullscreenState || coveredBounds != _lastCoveredScreenBounds)
         {
             _lastFullscreenState = isFullscreen;
+            _lastCoveredScreenBounds = coveredBounds;
             FullscreenStateChanged?.Invoke(isFullscreen);
         }
     }

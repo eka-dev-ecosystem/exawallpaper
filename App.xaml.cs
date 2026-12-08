@@ -328,12 +328,30 @@ public partial class App : Application
 
     private void EvaluatePlayback()
     {
-        Log($"EvaluatePlayback: ShouldBePlaying = {_state.ShouldBePlaying}, WindowsCount = {_wallpaperWindows.Count}");
+        bool globalPaused = _state.IsPausedByUser || _state.IsPausedByPower;
+        var coveredBounds = _fullscreenDetector.FullscreenScreenBounds;
+        bool checkPerMonitorFullscreen = _config.AutoPauseOnFullscreen && _state.IsPausedByFullscreen && coveredBounds.HasValue;
+
+        int playingCount = 0;
         foreach (var win in _wallpaperWindows)
         {
-            if (_state.ShouldBePlaying)
+            bool shouldPlayWindow = !globalPaused;
+            if (shouldPlayWindow && checkPerMonitorFullscreen)
+            {
+                bool windowCovered = _config.MultiMonitorMode == "Span"
+                    ? win.ScreenBounds.IntersectsWith(coveredBounds!.Value)
+                    : win.ScreenBounds == coveredBounds!.Value || win.ScreenBounds.IntersectsWith(coveredBounds!.Value);
+
+                if (windowCovered)
+                {
+                    shouldPlayWindow = false;
+                }
+            }
+
+            if (shouldPlayWindow)
             {
                 win.Play();
+                playingCount++;
             }
             else
             {
@@ -341,7 +359,9 @@ public partial class App : Application
             }
         }
 
-        _state.IsPlaying = _state.ShouldBePlaying && _wallpaperWindows.Count > 0;
+        Log($"EvaluatePlayback: GlobalPaused = {globalPaused}, Fullscreen = {_state.IsPausedByFullscreen}, PlayingWindows = {playingCount}/{_wallpaperWindows.Count}");
+
+        _state.IsPlaying = playingCount > 0;
         if (_playPauseMenuItem != null)
         {
             _playPauseMenuItem.Text = _state.IsPlaying ? "Pause" : "Play";
