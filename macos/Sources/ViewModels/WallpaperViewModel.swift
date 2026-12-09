@@ -103,6 +103,13 @@ public final class WallpaperViewModel {
         self.config = newConfig
         configService.save(newConfig)
 
+        if !newConfig.autoPauseOnFullscreen {
+            state.isPausedByFullscreen = false
+        }
+        if !newConfig.autoPauseOnBattery {
+            state.isPausedByPower = false
+        }
+
         if multiMonitorChanged || monitorVideosChanged || videoChanged {
             state.currentVideoPath = effectiveActiveVideoPath(for: newConfig)
             state.isPausedByUser = false

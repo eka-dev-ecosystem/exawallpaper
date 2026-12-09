@@ -10,8 +10,16 @@ public class ConfigService
     private readonly string _configPath;
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
-    public ConfigService()
+    public ConfigService(string? customConfigPath = null)
     {
+        if (!string.IsNullOrWhiteSpace(customConfigPath))
+        {
+            string? dir = Path.GetDirectoryName(customConfigPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            _configPath = customConfigPath;
+            return;
+        }
+
         string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
         string folder = Path.Combine(appData, "ExaWallpaper");
         Directory.CreateDirectory(folder);

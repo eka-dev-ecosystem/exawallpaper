@@ -1,5 +1,7 @@
 using System;
 using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
 using System.Windows.Threading;
@@ -11,8 +13,6 @@ public class FullscreenDetectorService
     private readonly DispatcherTimer _timer;
     private bool _lastFullscreenState = false;
     private Rectangle? _lastCoveredScreenBounds;
-    private IntPtr _shellWindow;
-    private IntPtr _progmanWindow;
 
     public event Action<bool>? FullscreenStateChanged;
     public bool IsFullscreenAppRunning => _lastFullscreenState;
@@ -20,9 +20,6 @@ public class FullscreenDetectorService
 
     public FullscreenDetectorService(int checkIntervalMs = 1000)
     {
-        _shellWindow = NativeMethods.GetShellWindow();
-        _progmanWindow = NativeMethods.FindWindow("Progman", null);
-
         _timer = new DispatcherTimer
         {
             Interval = TimeSpan.FromMilliseconds(checkIntervalMs)
@@ -30,28 +27,64 @@ public class FullscreenDetectorService
         _timer.Tick += (s, e) => CheckForegroundWindow();
     }
 
-    public void Start()
-    {
-        _timer.Start();
-    }
+    public void Start() => _timer.Start();
 
-    public void Stop()
+    public void Stop() => _timer.Stop();
+
+    internal static bool IsShellOrDesktopClass(string className) =>
+        className is "Shell_TrayWnd"
+            or "Shell_SecondaryTrayWnd"
+            or "WorkerW"
+            or "Progman"
+            or "SHELLDLL_DefView"
+            or "SysListView32"
+            or "Windows.UI.Core.CoreWindow"
+            or "XamlExplorerHostIslandWindow"
+            or "TaskSwitcherWnd"
+            or "MultitaskingViewFrame"
+            or "TopLevelWindowForOverflowXamlIsland"
+            or "NotifyIconOverflowWindow"
+            or "Shell_InputSwitchTopLevelWindow"
+            or "ForegroundStaging";
+
+    internal static bool CoversBounds(Rectangle windowRect, Rectangle screenBounds) =>
+        windowRect.Left <= screenBounds.Left &&
+        windowRect.Top <= screenBounds.Top &&
+        windowRect.Right >= screenBounds.Right &&
+        windowRect.Bottom >= screenBounds.Bottom;
+
+    private static void Log(string message)
     {
-        _timer.Stop();
+        try
+        {
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string logFolder = Path.Combine(appData, "ExaWallpaper");
+            Directory.CreateDirectory(logFolder);
+            string logFile = Path.Combine(logFolder, "debug.log");
+            File.AppendAllText(logFile, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}: [FullscreenDetector] {message}\n");
+        }
+        catch { }
     }
 
     private void CheckForegroundWindow()
     {
         IntPtr fg = NativeMethods.GetForegroundWindow();
-        if (fg == IntPtr.Zero || fg == _shellWindow || fg == _progmanWindow)
+        if (fg == IntPtr.Zero)
         {
-            UpdateState(false, null);
+            UpdateState(false, null, null);
+            return;
+        }
+
+        IntPtr shellWindow = NativeMethods.GetShellWindow();
+        if (fg == shellWindow)
+        {
+            UpdateState(false, null, null);
             return;
         }
 
         if (NativeMethods.IsIconic(fg) || !NativeMethods.IsWindowVisible(fg))
         {
-            UpdateState(false, null);
+            UpdateState(false, null, null);
             return;
         }
 
@@ -59,7 +92,7 @@ public class FullscreenDetectorService
         NativeMethods.GetWindowThreadProcessId(fg, out uint fgPid);
         if (fgPid == Environment.ProcessId)
         {
-            UpdateState(false, null);
+            UpdateState(false, null, null);
             return;
         }
 
@@ -67,51 +100,55 @@ public class FullscreenDetectorService
         var className = new StringBuilder(256);
         NativeMethods.GetClassName(fg, className, className.Capacity);
         string name = className.ToString();
-
-        if (name == "Shell_TrayWnd" ||
-            name == "Shell_SecondaryTrayWnd" ||
-            name == "WorkerW" ||
-            name == "Progman" ||
-            name == "SHELLDLL_DefView" ||
-            name == "SysListView32" ||
-            name == "Windows.UI.Core.CoreWindow" ||
-            name == "XamlExplorerHostIslandWindow" ||
-            name == "TaskSwitcherWnd" ||
-            name == "MultitaskingViewFrame" ||
-            name == "TopLevelWindowForOverflowXamlIsland" ||
-            name == "NotifyIconOverflowWindow" ||
-            name == "Shell_InputSwitchTopLevelWindow" ||
-            name == "ForegroundStaging")
+        if (IsShellOrDesktopClass(name))
         {
-            UpdateState(false, null);
+            UpdateState(false, null, null);
             return;
         }
 
-        if (!NativeMethods.GetWindowRect(fg, out NativeMethods.RECT rect))
+        // Ignore cloaked UWP/virtual-desktop windows or transparent/tool overlays
+        if (NativeMethods.DwmGetWindowAttribute(fg, NativeMethods.DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
         {
-            UpdateState(false, null);
+            UpdateState(false, null, null);
             return;
         }
 
-        // Get the monitor on which this foreground window resides
+        long exStyle = NativeMethods.GetWindowLongPtr(fg, NativeMethods.GWL_EXSTYLE).ToInt64();
+        if ((exStyle & (NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE)) != 0)
+        {
+            UpdateState(false, null, null);
+            return;
+        }
+
+        // Prefer DWM extended frame bounds so invisible 7-8px resize shadows don't bleed across monitors
+        NativeMethods.RECT rect;
+        if (NativeMethods.DwmGetWindowAttribute(fg, NativeMethods.DWMWA_EXTENDED_FRAME_BOUNDS, out rect, Marshal.SizeOf<NativeMethods.RECT>()) != 0)
+        {
+            if (!NativeMethods.GetWindowRect(fg, out rect))
+            {
+                UpdateState(false, null, null);
+                return;
+            }
+        }
+
+        var winRect = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
         Screen screen = Screen.FromHandle(fg);
         var bounds = screen.Bounds;
 
-        // If the window covers or exceeds the screen resolution bounds
-        bool isFullscreen = rect.Left <= bounds.Left &&
-                             rect.Top <= bounds.Top &&
-                             rect.Right >= bounds.Right &&
-                             rect.Bottom >= bounds.Bottom;
-
-        UpdateState(isFullscreen, isFullscreen ? bounds : null);
+        bool isFullscreen = CoversBounds(winRect, bounds);
+        UpdateState(isFullscreen, isFullscreen ? bounds : null, isFullscreen ? $"{name} ({winRect.Left},{winRect.Top} {winRect.Width}x{winRect.Height})" : null);
     }
 
-    private void UpdateState(bool isFullscreen, Rectangle? coveredBounds)
+    private void UpdateState(bool isFullscreen, Rectangle? coveredBounds, string? detail)
     {
         if (isFullscreen != _lastFullscreenState || coveredBounds != _lastCoveredScreenBounds)
         {
             _lastFullscreenState = isFullscreen;
             _lastCoveredScreenBounds = coveredBounds;
+            if (isFullscreen && detail != null)
+            {
+                Log($"Fullscreen active: {detail} on screen {coveredBounds}");
+            }
             FullscreenStateChanged?.Invoke(isFullscreen);
         }
     }

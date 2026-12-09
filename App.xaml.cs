@@ -27,6 +27,8 @@ public partial class App : Application
     private AppConfig _config = null!;
     private readonly WallpaperState _state = new();
     private DateTime _lastRecoveryUtc = DateTime.MinValue;
+    private System.Windows.Threading.DispatcherTimer? _displayDebounceTimer;
+    private bool _isShuttingDown;
 
     private ToolStripMenuItem? _playPauseMenuItem;
     private ToolStripMenuItem? _muteMenuItem;
@@ -103,7 +105,12 @@ public partial class App : Application
         // If no video is selected yet, check for bundled sample wallpaper
         if (string.IsNullOrEmpty(_config.VideoPath) || !File.Exists(_config.VideoPath))
         {
-            string samplePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "sample-wallpapers", "gojo_satoru_live.mp4");
+            string samplesDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "sample-wallpapers");
+            string samplePath = Path.Combine(samplesDir, "exa_purple_live.mp4");
+            if (!File.Exists(samplePath))
+            {
+                samplePath = Path.Combine(samplesDir, "gojo_satoru_live.mp4");
+            }
             if (File.Exists(samplePath))
             {
                 _config.VideoPath = samplePath;
@@ -111,9 +118,16 @@ public partial class App : Application
             }
         }
 
+        // Keep Windows Startup registry path synchronized with the currently running executable
+        if (_config.RunAtStartup)
+        {
+            StartupService.SetStartup(true);
+        }
+
         _windowService = new WallpaperWindowService();
         _fullscreenDetector = new FullscreenDetectorService(1000);
         _powerMonitor = new PowerMonitorService();
+        _state.IsPausedByPower = _powerMonitor.IsSuspended || (_config.AutoPauseOnBattery && _powerMonitor.IsOnBattery);
 
         ReconfigureWallpaperWindows();
         InitializeTray();
@@ -145,6 +159,11 @@ public partial class App : Application
             string logFolder = Path.Combine(appData, "ExaWallpaper");
             Directory.CreateDirectory(logFolder);
             string logFile = Path.Combine(logFolder, "debug.log");
+            if (File.Exists(logFile) && new FileInfo(logFile).Length > 2 * 1024 * 1024)
+            {
+                string backupFile = Path.Combine(logFolder, "debug.old.log");
+                File.Move(logFile, backupFile, overwrite: true);
+            }
             File.AppendAllText(logFile, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}: [App] {message}\n");
         }
         catch { }
@@ -271,41 +290,90 @@ public partial class App : Application
         _notifyIcon.ShowBalloonTip(2000, "ExaWallpaper", "ExaWallpaper aktif di system tray.", ToolTipIcon.Info);
     }
 
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        if (_isShuttingDown) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_isShuttingDown) return;
+            if (_displayDebounceTimer == null)
+            {
+                _displayDebounceTimer = new System.Windows.Threading.DispatcherTimer
+                {
+                    Interval = TimeSpan.FromMilliseconds(300)
+                };
+                _displayDebounceTimer.Tick += (ts, te) =>
+                {
+                    _displayDebounceTimer?.Stop();
+                    if (!_isShuttingDown)
+                    {
+                        ReconfigureWallpaperWindows();
+                    }
+                };
+            }
+            _displayDebounceTimer.Stop();
+            _displayDebounceTimer.Start();
+        });
+    }
+
     private void InitializeListeners()
     {
         _fullscreenDetector.FullscreenStateChanged += isFullscreen =>
         {
-            if (!_config.AutoPauseOnFullscreen) return;
-
-            _state.IsPausedByFullscreen = isFullscreen;
+            if (_isShuttingDown) return;
+            _state.IsPausedByFullscreen = _config.AutoPauseOnFullscreen && isFullscreen;
             EvaluatePlayback();
         };
         _fullscreenDetector.Start();
 
         _powerMonitor.PowerPauseStateChanged += shouldPause =>
         {
-            if (!_config.AutoPauseOnBattery) return;
-
-            _state.IsPausedByPower = shouldPause;
+            if (_isShuttingDown) return;
+            _state.IsPausedByPower = _powerMonitor.IsSuspended || (_config.AutoPauseOnBattery && shouldPause);
             EvaluatePlayback();
         };
 
-        // Listen for display changes (monitors plugged / unplugged)
-        Microsoft.Win32.SystemEvents.DisplaySettingsChanged += (s, e) =>
+        _powerMonitor.SessionLockStateChanged += isLocked =>
         {
-            Dispatcher.Invoke(ReconfigureWallpaperWindows);
+            if (_isShuttingDown) return;
+            Log($"Session lock state changed: IsLocked = {isLocked}");
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_isShuttingDown) return;
+                if (!isLocked)
+                {
+                    RecoverLostWallpaperWindows();
+                }
+                EvaluatePlayback();
+            });
         };
+
+        _powerMonitor.ResumedFromSleep += () =>
+        {
+            if (_isShuttingDown) return;
+            Log("System resumed from sleep; verifying wallpaper windows.");
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_isShuttingDown) return;
+                RecoverLostWallpaperWindows();
+                EvaluatePlayback();
+            });
+        };
+
+        // Listen for display changes (monitors plugged / unplugged) with 300ms debounce
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
         // Recover automatically if Explorer/Progman restarts and destroys wallpaper HWNDs
         _windowService.WallpaperHandlesLost += () =>
         {
+            if (_isShuttingDown) return;
             Dispatcher.BeginInvoke(RecoverLostWallpaperWindows);
         };
     }
 
     private void RecoverLostWallpaperWindows()
     {
-        if (_wallpaperWindows.Count == 0) return;
+        if (_isShuttingDown || _wallpaperWindows.Count == 0) return;
 
         bool anyDead = false;
         foreach (var win in _wallpaperWindows)
@@ -328,25 +396,21 @@ public partial class App : Application
 
     private void EvaluatePlayback()
     {
-        bool globalPaused = _state.IsPausedByUser || _state.IsPausedByPower;
-        var coveredBounds = _fullscreenDetector.FullscreenScreenBounds;
-        bool checkPerMonitorFullscreen = _config.AutoPauseOnFullscreen && _state.IsPausedByFullscreen && coveredBounds.HasValue;
+        if (_isShuttingDown) return;
 
+        var coveredBounds = _fullscreenDetector.FullscreenScreenBounds;
         int playingCount = 0;
+
         foreach (var win in _wallpaperWindows)
         {
-            bool shouldPlayWindow = !globalPaused;
-            if (shouldPlayWindow && checkPerMonitorFullscreen)
-            {
-                bool windowCovered = _config.MultiMonitorMode == "Span"
-                    ? win.ScreenBounds.IntersectsWith(coveredBounds!.Value)
-                    : win.ScreenBounds == coveredBounds!.Value || win.ScreenBounds.IntersectsWith(coveredBounds!.Value);
-
-                if (windowCovered)
-                {
-                    shouldPlayWindow = false;
-                }
-            }
+            bool shouldPlayWindow = PlaybackPolicy.ShouldWindowPlay(
+                _config,
+                _state,
+                _powerMonitor.IsSuspended,
+                _powerMonitor.IsSessionLocked,
+                _powerMonitor.IsOnBattery,
+                win.ScreenBounds,
+                coveredBounds);
 
             if (shouldPlayWindow)
             {
@@ -359,7 +423,7 @@ public partial class App : Application
             }
         }
 
-        Log($"EvaluatePlayback: GlobalPaused = {globalPaused}, Fullscreen = {_state.IsPausedByFullscreen}, PlayingWindows = {playingCount}/{_wallpaperWindows.Count}");
+        Log($"EvaluatePlayback: UserPaused={_state.IsPausedByUser}, PowerPaused={_state.IsPausedByPower}, Locked={_powerMonitor.IsSessionLocked}, Fullscreen={_state.IsPausedByFullscreen}, Playing={playingCount}/{_wallpaperWindows.Count}");
 
         _state.IsPlaying = playingCount > 0;
         if (_playPauseMenuItem != null)
@@ -401,6 +465,17 @@ public partial class App : Application
         _settingsWindow.ConfigApplied += updatedConfig =>
         {
             _config = updatedConfig;
+            if (!_config.AutoPauseOnFullscreen)
+            {
+                _state.IsPausedByFullscreen = false;
+            }
+            else
+            {
+                _state.IsPausedByFullscreen = _fullscreenDetector.IsFullscreenAppRunning;
+            }
+
+            _state.IsPausedByPower = _powerMonitor.IsSuspended || (_config.AutoPauseOnBattery && _powerMonitor.IsOnBattery);
+
             ReconfigureWallpaperWindows();
 
             if (_muteMenuItem != null)
@@ -418,11 +493,18 @@ public partial class App : Application
 
     private void ShutdownApp()
     {
-        _fullscreenDetector.Stop();
-        _powerMonitor.Dispose();
+        if (_isShuttingDown) return;
+        _isShuttingDown = true;
+
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        _displayDebounceTimer?.Stop();
+        _displayDebounceTimer = null;
+
+        _fullscreenDetector?.Stop();
+        _powerMonitor?.Dispose();
         foreach (var win in _wallpaperWindows)
         {
-            _windowService.DetachWallpaper(win);
+            _windowService?.DetachWallpaper(win);
         }
         _wallpaperWindows.Clear();
 
@@ -440,6 +522,9 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _isShuttingDown = true;
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        _displayDebounceTimer?.Stop();
         Log($"App OnExit called with exitCode: {e.ApplicationExitCode}");
         _windowService?.RestoreDesktop();
         if (_singleInstanceMutex != null)

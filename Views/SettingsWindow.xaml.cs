@@ -33,6 +33,7 @@ public partial class SettingsWindow : Window
     {
         TxtVideoPath.Text = !string.IsNullOrEmpty(_config.VideoPath) ? _config.VideoPath : "No video selected";
         ChkMute.IsChecked = _config.IsMuted;
+        SldVolume.IsEnabled = !_config.IsMuted;
         SldVolume.Value = _config.Volume * 100;
         TxtVolumeVal.Text = $"{(int)(_config.Volume * 100)}%";
 
@@ -96,6 +97,7 @@ public partial class SettingsWindow : Window
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var txt = new System.Windows.Controls.TextBox
             {
@@ -110,6 +112,23 @@ public partial class SettingsWindow : Window
             };
             Grid.SetColumn(txt, 0);
             grid.Children.Add(txt);
+
+            var btnReset = new System.Windows.Controls.Button
+            {
+                Content = "Reset",
+                Margin = new Thickness(6, 0, 0, 0),
+                Padding = new Thickness(8, 4, 8, 4),
+                Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x3F, 0x3F, 0x46)),
+                Foreground = System.Windows.Media.Brushes.White,
+                BorderThickness = new Thickness(0),
+                FontSize = 11
+            };
+            btnReset.Click += (s, e) =>
+            {
+                txt.Text = "Using default video";
+            };
+            Grid.SetColumn(btnReset, 1);
+            grid.Children.Add(btnReset);
 
             var btn = new System.Windows.Controls.Button
             {
@@ -134,7 +153,7 @@ public partial class SettingsWindow : Window
                     txt.Text = dialog.FileName;
                 }
             };
-            Grid.SetColumn(btn, 1);
+            Grid.SetColumn(btn, 2);
             grid.Children.Add(btn);
 
             stack.Children.Add(grid);

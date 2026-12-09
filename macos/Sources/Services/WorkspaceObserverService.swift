@@ -105,8 +105,8 @@ public final class WorkspaceObserverService {
     }
 
     public func checkFullscreen() {
-        guard let screen = NSScreen.main else { return }
-        let screenFrame = screen.frame
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { return }
 
         guard let windowInfoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             updateFullscreen(false)
@@ -114,6 +114,7 @@ public final class WorkspaceObserverService {
         }
 
         var isCovered = false
+        let primaryHeight = screens[0].frame.height
 
         for info in windowInfoList {
             // Layer 0 is standard application window layer
@@ -127,12 +128,21 @@ public final class WorkspaceObserverService {
             }
 
             if let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
-               let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) {
-                // If a normal app window covers approximately the whole screen (allowing 1-2px rounding)
-                if bounds.width >= (screenFrame.width - 2) && bounds.height >= (screenFrame.height - 2) {
-                    isCovered = true
-                    break
+               let cgBounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) {
+                // Convert CG top-left coordinates to AppKit bottom-left coordinates to match each NSScreen accurately
+                let appKitY = primaryHeight - cgBounds.origin.y - cgBounds.height
+                let winFrame = CGRect(x: cgBounds.origin.x, y: appKitY, width: cgBounds.width, height: cgBounds.height)
+
+                for screen in screens {
+                    let sf = screen.frame
+                    if winFrame.intersects(sf) &&
+                       winFrame.width >= (sf.width - 2) &&
+                       winFrame.height >= (sf.height - 2) {
+                        isCovered = true
+                        break
+                    }
                 }
+                if isCovered { break }
             }
         }
 

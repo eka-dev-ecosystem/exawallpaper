@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
@@ -15,7 +16,9 @@ public class WallpaperWindow : IDisposable
 {
     private static readonly object _envLock = new();
     private static Task<CoreWebView2Environment>? _sharedEnvTask;
+    private static int _nextInstanceId;
 
+    private readonly int _instanceId;
     private readonly Form _form;
     private readonly WebView2 _webView;
     private bool _isMuted = true;
@@ -23,6 +26,7 @@ public class WallpaperWindow : IDisposable
     private string _stretchMode = "UniformToFill";
     private string? _currentVideoPath;
     private bool _isInitialized;
+    private bool _isDomReady;
     private bool _isDisposed;
     private bool _shouldPlay = true;
     private IntPtr _cachedHandle;
@@ -60,10 +64,11 @@ public class WallpaperWindow : IDisposable
         catch { }
     }
 
-    private class TransparentForm : Form
+    internal class TransparentForm : Form
     {
         public TransparentForm()
         {
+            AutoScaleMode = AutoScaleMode.None;
             SetStyle(ControlStyles.Selectable | ControlStyles.ResizeRedraw, false);
             SetStyle(ControlStyles.Opaque | ControlStyles.AllPaintingInWmPaint, true);
             TabStop = false;
@@ -130,8 +135,9 @@ public class WallpaperWindow : IDisposable
 
     public WallpaperWindow(IntPtr parentHwnd, IntPtr insertAfterHwnd, int x, int y, int width, int height)
     {
+        _instanceId = Interlocked.Increment(ref _nextInstanceId);
         ScreenBounds = new Rectangle(x, y, width, height);
-        Log($"Creating WallpaperWindow at ({x},{y} {width}x{height}) for parent 0x{parentHwnd.ToInt64():X}");
+        Log($"Creating WallpaperWindow #{_instanceId} at ({x},{y} {width}x{height}) for parent 0x{parentHwnd.ToInt64():X}");
 
         _form = new TransparentForm
         {
@@ -224,11 +230,27 @@ public class WallpaperWindow : IDisposable
                 Directory.CreateDirectory(userDataDir);
 
                 var options = new CoreWebView2EnvironmentOptions(
-                    "--disable-background-timer-throttling --disable-features=CalculateNativeWinOcclusion --disable-direct-composition-video-overlays --autoplay-policy=no-user-gesture-required");
-                _sharedEnvTask = CoreWebView2Environment.CreateAsync(userDataFolder: userDataDir, options: options);
+                    "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion --disable-direct-composition-video-overlays --autoplay-policy=no-user-gesture-required");
+                _sharedEnvTask = CreateEnvironmentAndHookExitAsync(userDataDir, options);
             }
             return _sharedEnvTask;
         }
+    }
+
+    private static async Task<CoreWebView2Environment> CreateEnvironmentAndHookExitAsync(
+        string userDataDir,
+        CoreWebView2EnvironmentOptions options)
+    {
+        var env = await CoreWebView2Environment.CreateAsync(userDataFolder: userDataDir, options: options);
+        env.BrowserProcessExited += (s, e) =>
+        {
+            Log($"Shared WebView2 browser process exited ({e.BrowserProcessExitKind}); resetting shared environment.");
+            lock (_envLock)
+            {
+                _sharedEnvTask = null;
+            }
+        };
+        return env;
     }
 
     private async Task InitializeWebViewAsync()
@@ -249,11 +271,36 @@ public class WallpaperWindow : IDisposable
 
             _webView.CoreWebView2.WebMessageReceived += (s, e) =>
             {
-                try { Log($"[WebView2] {e.TryGetWebMessageAsString()}"); } catch { }
+                try
+                {
+                    string msg = e.TryGetWebMessageAsString();
+                    if (msg == "__EXA_READY__")
+                    {
+                        _isDomReady = true;
+                        SyncStateToWebView();
+                        return;
+                    }
+                    Log($"[WebView2 #{_instanceId}] {msg}");
+                }
+                catch { }
+            };
+
+            _webView.CoreWebView2.ProcessFailed += (s, e) =>
+            {
+                Log($"[WebView2 #{_instanceId}] ProcessFailed: {e.ProcessFailedKind}");
+                if (!_isDisposed && !_form.IsDisposed &&
+                    (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited ||
+                     e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive))
+                {
+                    if (!string.IsNullOrEmpty(_currentVideoPath))
+                    {
+                        _form.BeginInvoke(() => NavigateVideo());
+                    }
+                }
             };
 
             _isInitialized = true;
-            Log("WebView2 initialized successfully.");
+            Log($"WebView2 #{_instanceId} initialized successfully.");
 
             if (!string.IsNullOrEmpty(_currentVideoPath))
             {
@@ -262,65 +309,39 @@ public class WallpaperWindow : IDisposable
         }
         catch (ObjectDisposedException)
         {
-            Log("InitializeWebViewAsync aborted because WallpaperWindow was already disposed.");
+            Log($"InitializeWebViewAsync #{_instanceId} aborted because WallpaperWindow was already disposed.");
         }
         catch (Exception ex)
         {
-            Log($"InitializeWebViewAsync exception: {ex.Message}");
+            Log($"InitializeWebViewAsync #{_instanceId} exception: {ex.Message}");
         }
     }
 
-    public void LoadVideo(string filePath)
+    internal static string BuildVideoUrl(string hostName, string fileName)
     {
-        if (_isDisposed || _form.IsDisposed) return;
-        Log($"LoadVideo: '{filePath}'");
-        if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
-        {
-            Log($"Video file does not exist: '{filePath}'");
-            return;
-        }
-
-        _currentVideoPath = filePath;
-
-        if (_isInitialized)
-        {
-            NavigateVideo();
-        }
+        string escaped = Uri.EscapeDataString(fileName).Replace("'", "%27");
+        return $"https://{hostName}/{escaped}";
     }
 
-    private void NavigateVideo()
+    internal static string BuildPlayerHtml(
+        string videoUrl,
+        string stretchMode,
+        bool isMuted,
+        double volume,
+        bool shouldPlay)
     {
-        var core = SafeCoreWebView;
-        if (string.IsNullOrEmpty(_currentVideoPath) || core == null) return;
-
-        string folder = Path.GetDirectoryName(_currentVideoPath) ?? "";
-        string fileName = Path.GetFileName(_currentVideoPath);
-
-        try
-        {
-            core.SetVirtualHostNameToFolderMapping(
-                "wallpaper.assets",
-                folder,
-                CoreWebView2HostResourceAccessKind.Allow);
-        }
-        catch (Exception ex)
-        {
-            Log($"SetVirtualHostNameToFolderMapping error: {ex.Message}");
-        }
-
-        string videoUrl = $"https://wallpaper.assets/{Uri.EscapeDataString(fileName)}";
-        string objectFit = _stretchMode switch
+        string objectFit = stretchMode switch
         {
             "Uniform" => "contain",
             "Fill" => "fill",
             _ => "cover"
         };
-        string mutedAttr = _isMuted ? "muted" : "";
-        string volumeStr = _volume.ToString("0.00", CultureInfo.InvariantCulture);
-        string initialPlayAttr = _shouldPlay ? "autoplay" : "";
-        string initialPlayJs = _shouldPlay ? "true" : "false";
+        string mutedAttr = isMuted ? "muted" : "";
+        string volumeStr = Math.Clamp(volume, 0.0, 1.0).ToString("0.00", CultureInfo.InvariantCulture);
+        string initialPlayAttr = shouldPlay ? "autoplay" : "";
+        string initialPlayJs = shouldPlay ? "true" : "false";
 
-        string html = $@"<!DOCTYPE html>
+        return $@"<!DOCTYPE html>
 <html>
 <head>
 <meta charset='utf-8'/>
@@ -364,6 +385,28 @@ public class WallpaperWindow : IDisposable
     const c = document.getElementById('pauseFrame');
     const ctx = c.getContext('2d', {{ alpha: false }});
     let desiredPlay = {initialPlayJs};
+    let hideTimer = null;
+    let lastTime = -1;
+    let stalledTicks = 0;
+
+    function postMsg(msg) {{
+      if (window.chrome && window.chrome.webview) {{
+        window.chrome.webview.postMessage(msg);
+      }}
+    }}
+
+    function clearHideTimer() {{
+      if (hideTimer !== null) {{
+        clearTimeout(hideTimer);
+        hideTimer = null;
+      }}
+    }}
+
+    function hideOverlayNow() {{
+      clearHideTimer();
+      if (!desiredPlay) return;
+      c.style.opacity = '0';
+    }}
 
     function drawCurrentFrame() {{
       if (!ctx || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return false;
@@ -392,6 +435,8 @@ public class WallpaperWindow : IDisposable
 
     window.__exaPause = () => {{
       desiredPlay = false;
+      clearHideTimer();
+      stalledTicks = 0;
       if (drawCurrentFrame()) {{
         c.style.opacity = '1';
       }}
@@ -400,46 +445,151 @@ public class WallpaperWindow : IDisposable
 
     window.__exaPlay = () => {{
       desiredPlay = true;
-      const hideOverlay = () => {{
-        if (!desiredPlay) return;
-        c.style.opacity = '0';
-      }};
+      stalledTicks = 0;
+      clearHideTimer();
+      hideTimer = setTimeout(hideOverlayNow, 120);
       if (v.paused) {{
         v.play().then(() => {{
           if (typeof v.requestVideoFrameCallback === 'function') {{
-            v.requestVideoFrameCallback(() => hideOverlay());
-          }} else {{
-            setTimeout(hideOverlay, 60);
+            v.requestVideoFrameCallback(() => hideOverlayNow());
           }}
-        }}).catch(() => {{}});
+        }}).catch(() => {{
+          hideOverlayNow();
+        }});
       }} else {{
-        hideOverlay();
+        hideOverlayNow();
       }}
     }};
 
-    window.__exaRefreshPauseFrame = () => {{
-      if (!desiredPlay && c.style.opacity === '1') {{
-        drawCurrentFrame();
+    window.__exaSync = (opts) => {{
+      if (typeof opts.muted === 'boolean') v.muted = opts.muted;
+      if (typeof opts.volume === 'number') v.volume = opts.volume;
+      if (typeof opts.fit === 'string') {{
+        v.style.objectFit = opts.fit;
+        if (!desiredPlay && c.style.opacity === '1') drawCurrentFrame();
+      }}
+      if (typeof opts.play === 'boolean') {{
+        if (opts.play) window.__exaPlay();
+        else window.__exaPause();
       }}
     }};
 
-    v.onplay = () => chrome.webview.postMessage('Video started playing');
-    v.onerror = () => chrome.webview.postMessage('Video error: ' + (v.error ? v.error.message : 'unknown'));
+    v.onplay = () => {{
+      if (desiredPlay && c.style.opacity !== '0' && hideTimer === null) {{
+        hideTimer = setTimeout(hideOverlayNow, 120);
+      }}
+      postMsg('Video started playing');
+    }};
+    v.onplaying = () => hideOverlayNow();
+    v.ontimeupdate = () => {{
+      if (desiredPlay && c.style.opacity !== '0') hideOverlayNow();
+    }};
+    v.onerror = () => postMsg('Video error: ' + (v.error ? v.error.message : 'unknown'));
     v.onloadeddata = () => {{
       if (!desiredPlay) {{
         window.__exaPause();
       }}
     }};
+
+    // Watchdog: recover automatically if Chromium/GPU decoder stalls after fullscreen occlusion
+    setInterval(() => {{
+      if (!desiredPlay || v.readyState < 2) {{
+        stalledTicks = 0;
+        lastTime = v.currentTime;
+        return;
+      }}
+      if (c.style.opacity !== '0') hideOverlayNow();
+      if (v.paused) {{
+        v.play().catch(() => {{}});
+        stalledTicks = 0;
+        return;
+      }}
+      if (Math.abs(v.currentTime - lastTime) < 0.001) {{
+        stalledTicks++;
+        if (stalledTicks >= 2) {{
+          stalledTicks = 0;
+          const dur = v.duration && isFinite(v.duration) && v.duration > 0 ? v.duration : 10;
+          v.currentTime = (v.currentTime + 0.04) % dur;
+          v.play().catch(() => {{}});
+          postMsg('Recovered stalled video playback');
+        }}
+      }} else {{
+        stalledTicks = 0;
+        lastTime = v.currentTime;
+      }}
+    }}, 1000);
+
     v.volume = {volumeStr};
     if (desiredPlay) {{
       v.play().catch(() => {{}});
     }}
+    postMsg('__EXA_READY__');
   </script>
 </body>
 </html>";
+    }
 
+    public void LoadVideo(string filePath)
+    {
+        if (_isDisposed || _form.IsDisposed) return;
+        Log($"LoadVideo #{_instanceId}: '{filePath}'");
+        if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
+        {
+            Log($"Video file does not exist: '{filePath}'");
+            return;
+        }
+
+        _currentVideoPath = filePath;
+
+        if (_isInitialized)
+        {
+            NavigateVideo();
+        }
+    }
+
+    private void NavigateVideo()
+    {
+        var core = SafeCoreWebView;
+        if (string.IsNullOrEmpty(_currentVideoPath) || core == null) return;
+
+        string folder = Path.GetDirectoryName(_currentVideoPath) ?? "";
+        string fileName = Path.GetFileName(_currentVideoPath);
+        string hostName = $"wallpaper-{_instanceId}.assets";
+
+        try
+        {
+            core.SetVirtualHostNameToFolderMapping(
+                hostName,
+                folder,
+                CoreWebView2HostResourceAccessKind.Allow);
+        }
+        catch (Exception ex)
+        {
+            Log($"SetVirtualHostNameToFolderMapping error: {ex.Message}");
+        }
+
+        string videoUrl = BuildVideoUrl(hostName, fileName);
+        string html = BuildPlayerHtml(videoUrl, _stretchMode, _isMuted, _volume, _shouldPlay);
+
+        _isDomReady = false;
         _webView.NavigateToString(html);
-        Log($"Navigated video to '{videoUrl}' (Fit: {objectFit}, Muted: {_isMuted}, Volume: {volumeStr})");
+        Log($"Navigated video #{_instanceId} to '{videoUrl}' (Fit: {_stretchMode}, Muted: {_isMuted}, Volume: {_volume:0.00}, Play: {_shouldPlay})");
+    }
+
+    private void SyncStateToWebView()
+    {
+        var core = SafeCoreWebView;
+        if (core == null || !_isDomReady) return;
+
+        string fit = _stretchMode switch { "Uniform" => "contain", "Fill" => "fill", _ => "cover" };
+        string vol = _volume.ToString("0.00", CultureInfo.InvariantCulture);
+        string muted = _isMuted ? "true" : "false";
+        string play = _shouldPlay ? "true" : "false";
+        try
+        {
+            core.ExecuteScriptAsync($"window.__exaSync && window.__exaSync({{ muted: {muted}, volume: {vol}, fit: '{fit}', play: {play} }});");
+        }
+        catch { }
     }
 
     public void Play()
@@ -448,9 +598,9 @@ public class WallpaperWindow : IDisposable
         _shouldPlay = true;
 
         var core = SafeCoreWebView;
-        if (core != null)
+        if (core != null && _isDomReady)
         {
-            try { core.ExecuteScriptAsync("window.__exaPlay ? window.__exaPlay() : document.getElementById('bgvid')?.play();"); } catch { }
+            try { core.ExecuteScriptAsync("window.__exaPlay && window.__exaPlay();"); } catch { }
         }
     }
 
@@ -460,9 +610,9 @@ public class WallpaperWindow : IDisposable
         _shouldPlay = false;
 
         var core = SafeCoreWebView;
-        if (core != null)
+        if (core != null && _isDomReady)
         {
-            try { core.ExecuteScriptAsync("window.__exaPause ? window.__exaPause() : document.getElementById('bgvid')?.pause();"); } catch { }
+            try { core.ExecuteScriptAsync("window.__exaPause && window.__exaPause();"); } catch { }
         }
     }
 
@@ -470,9 +620,9 @@ public class WallpaperWindow : IDisposable
     {
         _isMuted = isMuted;
         var core = SafeCoreWebView;
-        if (core != null)
+        if (core != null && _isDomReady)
         {
-            try { core.ExecuteScriptAsync($"var v=document.getElementById('bgvid'); if(v) v.muted = {isMuted.ToString().ToLower()};"); } catch { }
+            try { core.ExecuteScriptAsync($"window.__exaSync && window.__exaSync({{ muted: {isMuted.ToString().ToLower()} }});"); } catch { }
         }
     }
 
@@ -480,10 +630,10 @@ public class WallpaperWindow : IDisposable
     {
         _volume = Math.Clamp(volume, 0.0, 1.0);
         var core = SafeCoreWebView;
-        if (core != null)
+        if (core != null && _isDomReady)
         {
             string vol = _volume.ToString("0.00", CultureInfo.InvariantCulture);
-            try { core.ExecuteScriptAsync($"var v=document.getElementById('bgvid'); if(v) v.volume = {vol};"); } catch { }
+            try { core.ExecuteScriptAsync($"window.__exaSync && window.__exaSync({{ volume: {vol} }});"); } catch { }
         }
     }
 
@@ -491,10 +641,10 @@ public class WallpaperWindow : IDisposable
     {
         _stretchMode = mode;
         var core = SafeCoreWebView;
-        if (core != null)
+        if (core != null && _isDomReady)
         {
             string fit = mode switch { "Uniform" => "contain", "Fill" => "fill", _ => "cover" };
-            try { core.ExecuteScriptAsync($"var v=document.getElementById('bgvid'); if(v) v.style.objectFit = '{fit}'; if(window.__exaRefreshPauseFrame) window.__exaRefreshPauseFrame();"); } catch { }
+            try { core.ExecuteScriptAsync($"window.__exaSync && window.__exaSync({{ fit: '{fit}' }});"); } catch { }
         }
     }
 
@@ -507,8 +657,9 @@ public class WallpaperWindow : IDisposable
     {
         if (_isDisposed && _form.IsDisposed && _webView.IsDisposed) return;
         _isDisposed = true;
+        _isDomReady = false;
 
-        Log($"Disposing WallpaperWindow 0x{_cachedHandle.ToInt64():X}");
+        Log($"Disposing WallpaperWindow #{_instanceId} 0x{_cachedHandle.ToInt64():X}");
 
         try
         {

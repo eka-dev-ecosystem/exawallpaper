@@ -27,6 +27,9 @@ jobs:
       - name: Build Windows Executable
         run: dotnet build ExaWallpaper.csproj -c Release
 
+      - name: Run Windows Automated Tests
+        run: dotnet test tests/ExaWallpaper.Tests/ExaWallpaper.Tests.csproj -c Release --verbosity normal
+
   build-macos:
     name: Build macOS Swift (macos-latest)
     runs-on: macos-latest

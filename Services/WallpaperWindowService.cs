@@ -15,6 +15,7 @@ namespace ExaWallpaper.Services;
 public class WallpaperWindowService
 {
     private readonly List<IntPtr> _attachedHandles = new();
+    private readonly List<IntPtr> _hiddenWorkerHandles = new();
     private readonly object _handleLock = new();
     private IntPtr _desktopParent = IntPtr.Zero;
     private IntPtr _insertAfter = IntPtr.Zero;
@@ -118,25 +119,70 @@ public class WallpaperWindowService
         staticWallpaperWorker = staticWorker;
     }
 
+    private void HideStaticWorkersLocked()
+    {
+        if (_desktopParent != IntPtr.Zero && NativeMethods.IsWindow(_desktopParent))
+        {
+            IntPtr w = IntPtr.Zero;
+            while ((w = NativeMethods.FindWindowEx(_desktopParent, w, "WorkerW", null)) != IntPtr.Zero)
+            {
+                if (!NativeMethods.IsWindow(w)) continue;
+                bool isParentOfAny = false;
+                foreach (var h in _attachedHandles)
+                {
+                    if (NativeMethods.GetParent(h) == w) { isParentOfAny = true; break; }
+                }
+                if (!isParentOfAny && NativeMethods.IsWindowVisible(w))
+                {
+                    NativeMethods.ShowWindow(w, NativeMethods.SW_HIDE);
+                    if (!_hiddenWorkerHandles.Contains(w))
+                    {
+                        _hiddenWorkerHandles.Add(w);
+                    }
+                    Log($"Static wallpaper WorkerW 0x{w.ToInt64():X} hidden.");
+                }
+            }
+        }
+        else if (_workerW != IntPtr.Zero && NativeMethods.IsWindow(_workerW) && NativeMethods.IsWindowVisible(_workerW))
+        {
+            NativeMethods.ShowWindow(_workerW, NativeMethods.SW_HIDE);
+            if (!_hiddenWorkerHandles.Contains(_workerW))
+            {
+                _hiddenWorkerHandles.Add(_workerW);
+            }
+            Log($"Static wallpaper WorkerW 0x{_workerW.ToInt64():X} hidden.");
+        }
+    }
+
     public WallpaperWindow CreateWallpaper(int x, int y, int width, int height)
     {
         _recoveryPending = false;
         LocateDesktopLayers(out _desktopParent, out _insertAfter, out _workerW);
 
-        // Hide static wallpaper WorkerW so video wallpaper displays on desktop!
-        if (_workerW != IntPtr.Zero && NativeMethods.IsWindow(_workerW))
+        IntPtr initialInsertAfter = _insertAfter;
+        lock (_handleLock)
         {
-            NativeMethods.ShowWindow(_workerW, NativeMethods.SW_HIDE);
-            Log($"Static wallpaper WorkerW 0x{_workerW.ToInt64():X} hidden.");
+            HideStaticWorkersLocked();
+            // Chain after the last valid attached handle so multi-monitor windows never swap Z-order on first tick
+            for (int i = _attachedHandles.Count - 1; i >= 0; i--)
+            {
+                IntPtr existing = _attachedHandles[i];
+                if (existing != IntPtr.Zero && NativeMethods.IsWindow(existing) && NativeMethods.GetParent(existing) == _desktopParent)
+                {
+                    initialInsertAfter = existing;
+                    break;
+                }
+            }
         }
 
-        var win = new WallpaperWindow(_desktopParent, _insertAfter, x, y, width, height);
+        var win = new WallpaperWindow(_desktopParent, initialInsertAfter, x, y, width, height);
 
         lock (_handleLock)
         {
-            if (!_attachedHandles.Contains(win.Handle))
+            IntPtr h = win.Handle != IntPtr.Zero ? win.Handle : win.LastKnownHandle;
+            if (h != IntPtr.Zero && !_attachedHandles.Contains(h))
             {
-                _attachedHandles.Add(win.Handle);
+                _attachedHandles.Add(h);
             }
         }
 
@@ -253,6 +299,42 @@ public class WallpaperWindowService
         catch { }
     }
 
+    internal static int EnforceZOrderChain(IntPtr insertAfter, System.Collections.Generic.IReadOnlyList<IntPtr> handles)
+    {
+        int adjusted = 0;
+        if (handles.Count == 0) return 0;
+
+        IntPtr expectedPrev = (insertAfter != IntPtr.Zero && NativeMethods.IsWindow(insertAfter))
+            ? insertAfter
+            : IntPtr.Zero;
+
+        for (int i = 0; i < handles.Count; i++)
+        {
+            IntPtr h = handles[i];
+            bool alreadyInPlace = expectedPrev != IntPtr.Zero
+                ? NativeMethods.GetWindow(expectedPrev, NativeMethods.GW_HWNDNEXT) == h
+                : NativeMethods.GetWindow(h, NativeMethods.GW_HWNDNEXT) == IntPtr.Zero;
+
+            if (!alreadyInPlace)
+            {
+                IntPtr targetAfter = expectedPrev != IntPtr.Zero
+                    ? expectedPrev
+                    : new IntPtr(NativeMethods.HWND_BOTTOM);
+
+                NativeMethods.SetWindowPos(
+                    h,
+                    targetAfter,
+                    0, 0, 0, 0,
+                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER | NativeMethods.SWP_NOCOPYBITS);
+                adjusted++;
+            }
+
+            expectedPrev = h;
+        }
+
+        return adjusted;
+    }
+
     private void EnsureTimerStarted()
     {
         if (_zOrderTimer != null) return;
@@ -282,36 +364,14 @@ public class WallpaperWindowService
                     }
                 }
 
-                // Chain Z-order sequentially behind SHELLDLL_DefView and only touch SetWindowPos when out of order
-                // so multi-monitor windows never swap Z-order or force DWM recomposition every 2 seconds.
                 if (!lostHandle && _attachedHandles.Count > 0)
                 {
-                    IntPtr expectedPrev = (_insertAfter != IntPtr.Zero && NativeMethods.IsWindow(_insertAfter))
-                        ? _insertAfter
-                        : IntPtr.Zero;
+                    EnforceZOrderChain(_insertAfter, _attachedHandles);
+                }
 
-                    for (int i = 0; i < _attachedHandles.Count; i++)
-                    {
-                        IntPtr h = _attachedHandles[i];
-                        bool alreadyInPlace = expectedPrev != IntPtr.Zero
-                            ? NativeMethods.GetWindow(expectedPrev, NativeMethods.GW_HWNDNEXT) == h
-                            : NativeMethods.GetWindow(h, NativeMethods.GW_HWNDNEXT) == IntPtr.Zero;
-
-                        if (!alreadyInPlace)
-                        {
-                            IntPtr targetAfter = expectedPrev != IntPtr.Zero
-                                ? expectedPrev
-                                : new IntPtr(NativeMethods.HWND_BOTTOM);
-
-                            NativeMethods.SetWindowPos(
-                                h,
-                                targetAfter,
-                                0, 0, 0, 0,
-                                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER | NativeMethods.SWP_NOCOPYBITS);
-                        }
-
-                        expectedPrev = h;
-                    }
+                if (!lostHandle && !_recoveryPending)
+                {
+                    HideStaticWorkersLocked();
                 }
             }
 
@@ -327,33 +387,6 @@ public class WallpaperWindowService
             {
                 WallpaperHandlesLost?.Invoke();
                 return;
-            }
-
-            if (_desktopParent != IntPtr.Zero)
-            {
-                IntPtr w = IntPtr.Zero;
-                while ((w = NativeMethods.FindWindowEx(_desktopParent, w, "WorkerW", null)) != IntPtr.Zero)
-                {
-                    if (NativeMethods.IsWindow(w) && NativeMethods.IsWindowVisible(w))
-                    {
-                        bool isParentOfAny = false;
-                        lock (_handleLock)
-                        {
-                            foreach (var h in _attachedHandles)
-                            {
-                                if (NativeMethods.GetParent(h) == w) { isParentOfAny = true; break; }
-                            }
-                        }
-                        if (!isParentOfAny)
-                        {
-                            NativeMethods.ShowWindow(w, NativeMethods.SW_HIDE);
-                        }
-                    }
-                }
-            }
-            else if (_workerW != IntPtr.Zero && NativeMethods.IsWindow(_workerW) && NativeMethods.IsWindowVisible(_workerW))
-            {
-                NativeMethods.ShowWindow(_workerW, NativeMethods.SW_HIDE);
             }
         };
         _zOrderTimer.Start();
@@ -398,13 +431,23 @@ public class WallpaperWindowService
                 }
             }
             _attachedHandles.Clear();
+
+            foreach (var w in _hiddenWorkerHandles)
+            {
+                if (w != IntPtr.Zero && NativeMethods.IsWindow(w))
+                {
+                    NativeMethods.ShowWindow(w, NativeMethods.SW_SHOW);
+                    Log($"Static WorkerW 0x{w.ToInt64():X} restored.");
+                }
+            }
+            _hiddenWorkerHandles.Clear();
         }
 
         if (_workerW != IntPtr.Zero && NativeMethods.IsWindow(_workerW))
         {
             NativeMethods.ShowWindow(_workerW, NativeMethods.SW_SHOW);
-            NativeMethods.InvalidateRect(IntPtr.Zero, IntPtr.Zero, true);
-            Log($"Static WorkerW 0x{_workerW.ToInt64():X} restored and desktop invalidated.");
         }
+        NativeMethods.InvalidateRect(IntPtr.Zero, IntPtr.Zero, true);
+        Log("Desktop invalidated and restored.");
     }
 }
