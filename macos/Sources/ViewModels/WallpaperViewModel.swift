@@ -9,6 +9,7 @@ public final class WallpaperViewModel {
 
     public private(set) var config: AppConfig
     public private(set) var state: WallpaperState = WallpaperState()
+    private var coveredScreenIndices: Set<Int> = []
 
     public var onStateChanged: ((WallpaperState) -> Void)?
 
@@ -22,19 +23,21 @@ public final class WallpaperViewModel {
         setupListeners()
 
         if config.videoPath == nil || !FileManager.default.fileExists(atPath: config.videoPath!) {
-            if let bundledSample = Bundle.main.path(forResource: "sakurajima_mai_live", ofType: "mp4", inDirectory: "sample-wallpapers") ??
-                                   Bundle.main.path(forResource: "gojo_satoru_live", ofType: "mp4", inDirectory: "sample-wallpapers") {
-                config.videoPath = bundledSample
+            let preferredSamples = ["exa_purple_live", "sakurajima_mai_live", "gojo_satoru_live", "yae_miko_live"]
+            for sampleName in preferredSamples {
+                if let bundledSample = Bundle.main.path(forResource: sampleName, ofType: "mp4", inDirectory: "sample-wallpapers") {
+                    config.videoPath = bundledSample
+                    break
+                }
             }
         }
 
-        desktopService.configure(with: config)
+        state.currentVideoPath = effectiveActiveVideoPath(for: config)
+        state.isPausedByPower = config.autoPauseOnBattery && powerMonitor.isLowPowerModeEnabled
 
-        let activeDisplayPath = effectiveActiveVideoPath(for: config)
-        if let path = activeDisplayPath {
-            state.currentVideoPath = path
-            state.isPlaying = true
-        }
+        desktopService.configure(with: config)
+        workspaceObserver.checkFullscreen()
+        evaluatePlayback()
     }
 
     private func effectiveActiveVideoPath(for cfg: AppConfig) -> String? {
@@ -48,16 +51,21 @@ public final class WallpaperViewModel {
     }
 
     private func setupListeners() {
+        desktopService.onWindowsReconfigured = { [weak self] in
+            self?.evaluatePlayback()
+        }
+
         workspaceObserver.onScreenSleepChanged = { [weak self] isSleeping in
             guard let self = self else { return }
             self.state.isPausedByScreenSleep = isSleeping
             self.evaluatePlayback()
         }
 
-        workspaceObserver.onFullscreenChanged = { [weak self] isFullscreen in
+        workspaceObserver.onCoveredScreensChanged = { [weak self] covered in
             guard let self = self else { return }
+            self.coveredScreenIndices = covered
             if self.config.autoPauseOnFullscreen {
-                self.state.isPausedByFullscreen = isFullscreen
+                self.state.isPausedByFullscreen = !covered.isEmpty
                 self.evaluatePlayback()
             }
         }
@@ -105,9 +113,16 @@ public final class WallpaperViewModel {
 
         if !newConfig.autoPauseOnFullscreen {
             state.isPausedByFullscreen = false
+        } else {
+            workspaceObserver.checkFullscreen()
+            coveredScreenIndices = workspaceObserver.lastCoveredScreens
+            state.isPausedByFullscreen = !coveredScreenIndices.isEmpty
         }
+
         if !newConfig.autoPauseOnBattery {
             state.isPausedByPower = false
+        } else {
+            state.isPausedByPower = powerMonitor.isLowPowerModeEnabled
         }
 
         if multiMonitorChanged || monitorVideosChanged || videoChanged {
@@ -126,13 +141,12 @@ public final class WallpaperViewModel {
     }
 
     private func evaluatePlayback() {
-        if state.shouldBePlaying {
-            desktopService.play()
-            state.isPlaying = true
-        } else {
-            desktopService.pause()
-            state.isPlaying = false
-        }
+        let anyPlaying = desktopService.applyPlaybackPolicy(
+            config: config,
+            state: state,
+            coveredScreenIndices: coveredScreenIndices
+        )
+        state.isPlaying = anyPlaying
         notifyState()
     }
 

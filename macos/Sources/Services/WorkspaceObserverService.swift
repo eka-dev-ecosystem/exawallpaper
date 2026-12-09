@@ -5,11 +5,26 @@ import Foundation
 public final class WorkspaceObserverService {
     public var onScreenSleepChanged: ((Bool) -> Void)?
     public var onFullscreenChanged: ((Bool) -> Void)?
+    public var onCoveredScreensChanged: ((Set<Int>) -> Void)?
+
+    public private(set) var lastCoveredScreens: Set<Int> = []
 
     private var observers: [NSObjectProtocol] = []
     private var distObservers: [NSObjectProtocol] = []
     private var pollingTimer: Timer?
     private var lastFullscreenState = false
+
+    private static let ignoredOwners: Set<String> = [
+        "Dock",
+        "Window Server",
+        "ExaWallpaper",
+        "Finder",
+        "Wallpaper",
+        "WallpaperAgent",
+        "Control Center",
+        "Notification Center",
+        "WindowManager"
+    ]
 
     public init() {
         registerWorkspaceNotifications()
@@ -109,12 +124,12 @@ public final class WorkspaceObserverService {
         guard !screens.isEmpty else { return }
 
         guard let windowInfoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            updateFullscreen(false)
+            updateCoveredScreens([])
             return
         }
 
-        var isCovered = false
         let primaryHeight = screens[0].frame.height
+        var candidateFrames: [CGRect] = []
 
         for info in windowInfoList {
             // Layer 0 is standard application window layer
@@ -122,34 +137,31 @@ public final class WorkspaceObserverService {
             guard let ownerName = info[kCGWindowOwnerName as String] as? String else { continue }
             guard let alpha = info[kCGWindowAlpha as String] as? Double, alpha > 0.8 else { continue }
 
-            // Skip desktop elements, dock, our own wallpaper app
-            if ownerName == "Dock" || ownerName == "Window Server" || ownerName == "ExaWallpaper" || ownerName == "Finder" {
+            if Self.ignoredOwners.contains(ownerName) {
                 continue
             }
 
             if let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
                let cgBounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) {
-                // Convert CG top-left coordinates to AppKit bottom-left coordinates to match each NSScreen accurately
-                let appKitY = primaryHeight - cgBounds.origin.y - cgBounds.height
-                let winFrame = CGRect(x: cgBounds.origin.x, y: appKitY, width: cgBounds.width, height: cgBounds.height)
-
-                for screen in screens {
-                    let sf = screen.frame
-                    if winFrame.intersects(sf) &&
-                       winFrame.width >= (sf.width - 2) &&
-                       winFrame.height >= (sf.height - 2) {
-                        isCovered = true
-                        break
-                    }
-                }
-                if isCovered { break }
+                let winFrame = PlaybackPolicy.convertCGToAppKitRect(cgBounds, primaryScreenHeight: primaryHeight)
+                candidateFrames.append(winFrame)
             }
         }
 
-        updateFullscreen(isCovered)
+        let covered = PlaybackPolicy.detectCoveredScreenIndices(
+            screenFrames: screens.map(\.frame),
+            windowFrames: candidateFrames
+        )
+        updateCoveredScreens(covered)
     }
 
-    private func updateFullscreen(_ isFullscreen: Bool) {
+    private func updateCoveredScreens(_ covered: Set<Int>) {
+        if covered != lastCoveredScreens {
+            lastCoveredScreens = covered
+            onCoveredScreensChanged?(covered)
+        }
+
+        let isFullscreen = !covered.isEmpty
         if isFullscreen != lastFullscreenState {
             lastFullscreenState = isFullscreen
             onFullscreenChanged?(isFullscreen)

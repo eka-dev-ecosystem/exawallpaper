@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-public final class MenuBarView: NSObject {
+public final class MenuBarView: NSObject, NSWindowDelegate {
     private let viewModel: WallpaperViewModel
     private var statusItem: NSStatusItem!
     private var settingsWindow: NSWindow?
@@ -131,10 +131,17 @@ public final class MenuBarView: NSObject {
         window.styleMask = [.titled, .closable]
         window.center()
         window.isReleasedWhenClosed = false
+        window.delegate = self
 
         self.settingsWindow = window
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        if let closing = notification.object as? NSWindow, closing === settingsWindow {
+            settingsWindow = nil
+        }
     }
 
     @objc private func quitApp() {

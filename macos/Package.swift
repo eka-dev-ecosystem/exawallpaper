@@ -15,6 +15,11 @@ let package = Package(
             name: "ExaWallpaper",
             dependencies: [],
             path: "Sources"
+        ),
+        .testTarget(
+            name: "ExaWallpaperTests",
+            dependencies: ["ExaWallpaper"],
+            path: "Tests"
         )
     ]
 )

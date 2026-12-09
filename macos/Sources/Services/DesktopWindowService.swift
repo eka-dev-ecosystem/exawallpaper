@@ -45,11 +45,18 @@ final class PlayerHostingView: NSView {
 }
 
 public final class DesktopWindowService {
+    private struct PlayerBinding {
+        let service: VideoPlayerService
+        let screenIndices: [Int]
+    }
+
     private var windows: [NSWindow] = []
     private var hostingViews: [PlayerHostingView] = []
-    private var playerServices: [VideoPlayerService] = []
+    private var playerBindings: [PlayerBinding] = []
     private var screenObserver: NSObjectProtocol?
     private var reconfigureWorkItem: DispatchWorkItem?
+
+    public var onWindowsReconfigured: (() -> Void)?
 
     public init() {
         screenObserver = NotificationCenter.default.addObserver(
@@ -77,23 +84,47 @@ public final class DesktopWindowService {
     }
 
     public func play() {
-        playerServices.forEach { $0.play() }
+        playerBindings.forEach { $0.service.play() }
     }
 
     public func pause() {
-        playerServices.forEach { $0.pause() }
+        playerBindings.forEach { $0.service.pause() }
+    }
+
+    @discardableResult
+    public func applyPlaybackPolicy(
+        config: AppConfig,
+        state: WallpaperState,
+        coveredScreenIndices: Set<Int>
+    ) -> Bool {
+        var anyPlaying = false
+        for binding in playerBindings {
+            let shouldPlay = PlaybackPolicy.shouldPlay(
+                config: config,
+                state: state,
+                coveredScreenIndices: coveredScreenIndices,
+                targetScreenIndices: binding.screenIndices
+            )
+            if shouldPlay {
+                binding.service.play()
+                anyPlaying = true
+            } else {
+                binding.service.pause()
+            }
+        }
+        return anyPlaying
     }
 
     public func setMuted(_ isMuted: Bool) {
-        playerServices.forEach { $0.setMuted(isMuted) }
+        playerBindings.forEach { $0.service.setMuted(isMuted) }
     }
 
     public func setVolume(_ volume: Float) {
-        playerServices.forEach { $0.setVolume(volume) }
+        playerBindings.forEach { $0.service.setVolume(volume) }
     }
 
     public func setScalingMode(_ mode: String) {
-        playerServices.forEach { $0.setScalingMode(mode) }
+        playerBindings.forEach { $0.service.setScalingMode(mode) }
     }
 
     private func resolveURL(from path: String?) -> URL? {
@@ -133,7 +164,7 @@ public final class DesktopWindowService {
             // spanning works even with "Displays have separate Spaces" and mixed DPI.
             let unionFrame = screens.dropFirst().reduce(screens[0].frame) { $0.union($1.frame) }
             let sharedService = VideoPlayerService()
-            playerServices.append(sharedService)
+            playerBindings.append(PlayerBinding(service: sharedService, screenIndices: Array(0..<screens.count)))
 
             for (index, screen) in screens.enumerated() {
                 let layer = index == 0 ? sharedService.playerLayer : sharedService.makeLayer()
@@ -151,7 +182,7 @@ public final class DesktopWindowService {
         case "PerMonitor":
             for (index, screen) in screens.enumerated() {
                 let service = VideoPlayerService()
-                playerServices.append(service)
+                playerBindings.append(PlayerBinding(service: service, screenIndices: [index]))
                 createDesktopWindow(for: screen, playerLayer: service.playerLayer)
 
                 let customURL = resolveURL(from: currentConfig.monitorVideos[String(index)])
@@ -164,13 +195,13 @@ public final class DesktopWindowService {
             // whereas NSScreen.main tracks whichever screen currently holds key focus.
             let primaryScreen = screens[0]
             let service = VideoPlayerService()
-            playerServices.append(service)
+            playerBindings.append(PlayerBinding(service: service, screenIndices: [0]))
             createDesktopWindow(for: primaryScreen, playerLayer: service.playerLayer)
             loadVideo(on: service, url: resolveURL(from: currentConfig.videoPath))
 
         default: // "Duplicate" or legacy "AllDisplays"
             let sharedService = VideoPlayerService()
-            playerServices.append(sharedService)
+            playerBindings.append(PlayerBinding(service: sharedService, screenIndices: Array(0..<screens.count)))
 
             for (index, screen) in screens.enumerated() {
                 let layer = index == 0 ? sharedService.playerLayer : sharedService.makeLayer()
@@ -179,6 +210,8 @@ public final class DesktopWindowService {
 
             loadVideo(on: sharedService, url: resolveURL(from: currentConfig.videoPath))
         }
+
+        onWindowsReconfigured?()
     }
 
     private func loadVideo(on service: VideoPlayerService, url: URL?) {
@@ -236,10 +269,10 @@ public final class DesktopWindowService {
     }
 
     public func cleanup() {
-        for service in playerServices {
-            service.dispose()
+        for binding in playerBindings {
+            binding.service.dispose()
         }
-        playerServices.removeAll()
+        playerBindings.removeAll()
 
         for window in windows {
             window.orderOut(nil)

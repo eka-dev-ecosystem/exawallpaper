@@ -32,7 +32,14 @@ public struct SettingsView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             // Header
-            HStack {
+            HStack(spacing: 12) {
+                if let appIcon = NSApp.applicationIconImage {
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 40, height: 40)
+                        .cornerRadius(8)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("ExaWallpaper Settings")
                         .font(.title2)

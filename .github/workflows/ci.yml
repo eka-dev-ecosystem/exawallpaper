@@ -40,3 +40,7 @@ jobs:
       - name: Build Swift Package
         working-directory: macos
         run: swift build -c release
+
+      - name: Run macOS Automated Tests
+        working-directory: macos
+        run: swift test
