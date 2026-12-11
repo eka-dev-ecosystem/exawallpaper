@@ -207,9 +207,21 @@ public partial class App : Application
                 break;
 
             default: // "Duplicate"
-                foreach (var s in Screen.AllScreens)
+                var dupScreens = Screen.AllScreens;
+                var dupRects = new List<System.Drawing.Rectangle>(dupScreens.Length);
+                foreach (var s in dupScreens) dupRects.Add(s.Bounds);
+
+                if (PlaybackPolicy.CanUseSingleWindowDuplicate(dupRects))
                 {
-                    CreateWindowForBounds(s.Bounds.X, s.Bounds.Y, s.Bounds.Width, s.Bounds.Height, _config.VideoPath);
+                    var dupVs = SystemInformation.VirtualScreen;
+                    CreateWindowForBounds(dupVs.X, dupVs.Y, dupVs.Width, dupVs.Height, _config.VideoPath, dupRects);
+                }
+                else
+                {
+                    foreach (var s in dupScreens)
+                    {
+                        CreateWindowForBounds(s.Bounds.X, s.Bounds.Y, s.Bounds.Width, s.Bounds.Height, _config.VideoPath);
+                    }
                 }
                 break;
         }
@@ -217,9 +229,9 @@ public partial class App : Application
         EvaluatePlayback();
     }
 
-    private void CreateWindowForBounds(int x, int y, int width, int height, string? videoPath)
+    private void CreateWindowForBounds(int x, int y, int width, int height, string? videoPath, IReadOnlyList<System.Drawing.Rectangle>? duplicateViewports = null)
     {
-        var win = _windowService.CreateWallpaper(x, y, width, height);
+        var win = _windowService.CreateWallpaper(x, y, width, height, duplicateViewports);
         win.SetMuted(_config.IsMuted);
         win.SetVolume(_config.Volume);
         win.SetStretchMode(_config.StretchMode);
@@ -398,19 +410,46 @@ public partial class App : Application
     {
         if (_isShuttingDown) return;
 
-        var coveredBounds = _fullscreenDetector.FullscreenScreenBounds;
+        var coveredBounds = _fullscreenDetector.CoveredScreenBounds;
+        bool hasTrueFullscreen = _fullscreenDetector.HasTrueFullscreenApp;
         int playingCount = 0;
 
         foreach (var win in _wallpaperWindows)
         {
-            bool shouldPlayWindow = PlaybackPolicy.ShouldWindowPlay(
-                _config,
-                _state,
-                _powerMonitor.IsSuspended,
-                _powerMonitor.IsSessionLocked,
-                _powerMonitor.IsOnBattery,
-                win.ScreenBounds,
-                coveredBounds);
+            bool shouldPlayWindow;
+            if (win.DuplicateViewports.Count >= 2)
+            {
+                // Single-decoder Duplicate window plays if ANY monitor viewport is unobstructed
+                shouldPlayWindow = false;
+                foreach (var vp in win.DuplicateViewports)
+                {
+                    if (PlaybackPolicy.ShouldWindowPlay(
+                        _config,
+                        _state,
+                        _powerMonitor.IsSuspended,
+                        _powerMonitor.IsSessionLocked,
+                        _powerMonitor.IsOnBattery,
+                        vp,
+                        coveredBounds,
+                        hasTrueFullscreen))
+                    {
+                        shouldPlayWindow = true;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                shouldPlayWindow = PlaybackPolicy.ShouldWindowPlay(
+                    _config,
+                    _state,
+                    _powerMonitor.IsSuspended,
+                    _powerMonitor.IsSessionLocked,
+                    _powerMonitor.IsOnBattery,
+                    win.ScreenBounds,
+                    coveredBounds,
+                    hasTrueFullscreen);
+            }
 
             if (shouldPlayWindow)
             {
@@ -423,7 +462,7 @@ public partial class App : Application
             }
         }
 
-        Log($"EvaluatePlayback: UserPaused={_state.IsPausedByUser}, PowerPaused={_state.IsPausedByPower}, Locked={_powerMonitor.IsSessionLocked}, Fullscreen={_state.IsPausedByFullscreen}, Playing={playingCount}/{_wallpaperWindows.Count}");
+        Log($"EvaluatePlayback: UserPaused={_state.IsPausedByUser}, PowerPaused={_state.IsPausedByPower}, Locked={_powerMonitor.IsSessionLocked}, Occluded={_state.IsPausedByFullscreen} (TrueFS={hasTrueFullscreen}, Covered={coveredBounds.Count}), Playing={playingCount}/{_wallpaperWindows.Count}");
 
         _state.IsPlaying = playingCount > 0;
         if (_playPauseMenuItem != null)

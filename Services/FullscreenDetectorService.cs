@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
@@ -12,11 +14,14 @@ public class FullscreenDetectorService
 {
     private readonly DispatcherTimer _timer;
     private bool _lastFullscreenState = false;
-    private Rectangle? _lastCoveredScreenBounds;
+    private bool _lastHasTrueFullscreen = false;
+    private HashSet<Rectangle> _lastCoveredScreens = new();
 
     public event Action<bool>? FullscreenStateChanged;
     public bool IsFullscreenAppRunning => _lastFullscreenState;
-    public Rectangle? FullscreenScreenBounds => _lastCoveredScreenBounds;
+    public bool HasTrueFullscreenApp => _lastHasTrueFullscreen;
+    public IReadOnlyCollection<Rectangle> CoveredScreenBounds => _lastCoveredScreens;
+    public Rectangle? FullscreenScreenBounds => _lastCoveredScreens.Count > 0 ? _lastCoveredScreens.First() : null;
 
     public FullscreenDetectorService(int checkIntervalMs = 1000)
     {
@@ -24,7 +29,7 @@ public class FullscreenDetectorService
         {
             Interval = TimeSpan.FromMilliseconds(checkIntervalMs)
         };
-        _timer.Tick += (s, e) => CheckForegroundWindow();
+        _timer.Tick += (s, e) => CheckVisibleWindows();
     }
 
     public void Start() => _timer.Start();
@@ -48,10 +53,29 @@ public class FullscreenDetectorService
             or "ForegroundStaging";
 
     internal static bool CoversBounds(Rectangle windowRect, Rectangle screenBounds) =>
-        windowRect.Left <= screenBounds.Left &&
-        windowRect.Top <= screenBounds.Top &&
-        windowRect.Right >= screenBounds.Right &&
-        windowRect.Bottom >= screenBounds.Bottom;
+        CoversBounds(windowRect, screenBounds, tolerance: 0);
+
+    internal static bool CoversBounds(Rectangle windowRect, Rectangle screenBounds, int tolerance) =>
+        windowRect.Left <= screenBounds.Left + tolerance &&
+        windowRect.Top <= screenBounds.Top + tolerance &&
+        windowRect.Right >= screenBounds.Right - tolerance &&
+        windowRect.Bottom >= screenBounds.Bottom - tolerance;
+
+    internal static bool IsTrueFullscreenWindow(long style, Rectangle windowRect, Rectangle screenBounds)
+    {
+        bool hasCaption = (style & NativeMethods.WS_CAPTION) == NativeMethods.WS_CAPTION;
+        return !hasCaption && CoversBounds(windowRect, screenBounds, tolerance: 2);
+    }
+
+    internal static bool CoversMonitorArea(Rectangle windowRect, Rectangle screenBounds, Rectangle workingArea, bool isZoomed)
+    {
+        if (CoversBounds(windowRect, screenBounds, tolerance: 2))
+        {
+            return true;
+        }
+
+        return isZoomed && CoversBounds(windowRect, workingArea, tolerance: 4);
+    }
 
     private static void Log(string message)
     {
@@ -66,90 +90,132 @@ public class FullscreenDetectorService
         catch { }
     }
 
-    private void CheckForegroundWindow()
+    private void CheckVisibleWindows()
     {
-        IntPtr fg = NativeMethods.GetForegroundWindow();
-        if (fg == IntPtr.Zero)
+        var screens = Screen.AllScreens;
+        if (screens.Length == 0)
         {
-            UpdateState(false, null, null);
+            UpdateState(false, new HashSet<Rectangle>(), null);
             return;
         }
 
         IntPtr shellWindow = NativeMethods.GetShellWindow();
-        if (fg == shellWindow)
-        {
-            UpdateState(false, null, null);
-            return;
-        }
+        IntPtr desktopWindow = NativeMethods.GetDesktopWindow();
+        uint ownPid = (uint)Environment.ProcessId;
 
-        if (NativeMethods.IsIconic(fg) || !NativeMethods.IsWindowVisible(fg))
-        {
-            UpdateState(false, null, null);
-            return;
-        }
-
-        // Ignore windows belonging to our own application
-        NativeMethods.GetWindowThreadProcessId(fg, out uint fgPid);
-        if (fgPid == Environment.ProcessId)
-        {
-            UpdateState(false, null, null);
-            return;
-        }
-
-        // Filter out Windows Taskbar, Start Menu, Alt+Tab switcher, and Desktop view windows
+        var coveredScreens = new HashSet<Rectangle>();
+        bool hasTrueFullscreen = false;
+        var details = new List<string>();
         var className = new StringBuilder(256);
-        NativeMethods.GetClassName(fg, className, className.Capacity);
-        string name = className.ToString();
-        if (IsShellOrDesktopClass(name))
-        {
-            UpdateState(false, null, null);
-            return;
-        }
 
-        // Ignore cloaked UWP/virtual-desktop windows or transparent/tool overlays
-        if (NativeMethods.DwmGetWindowAttribute(fg, NativeMethods.DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+        NativeMethods.EnumWindows((hWnd, lParam) =>
         {
-            UpdateState(false, null, null);
-            return;
-        }
-
-        long exStyle = NativeMethods.GetWindowLongPtr(fg, NativeMethods.GWL_EXSTYLE).ToInt64();
-        if ((exStyle & (NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE)) != 0)
-        {
-            UpdateState(false, null, null);
-            return;
-        }
-
-        // Prefer DWM extended frame bounds so invisible 7-8px resize shadows don't bleed across monitors
-        NativeMethods.RECT rect;
-        if (NativeMethods.DwmGetWindowAttribute(fg, NativeMethods.DWMWA_EXTENDED_FRAME_BOUNDS, out rect, Marshal.SizeOf<NativeMethods.RECT>()) != 0)
-        {
-            if (!NativeMethods.GetWindowRect(fg, out rect))
+            if (hWnd == IntPtr.Zero || hWnd == shellWindow || hWnd == desktopWindow)
             {
-                UpdateState(false, null, null);
-                return;
+                return true;
             }
-        }
 
-        var winRect = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
-        Screen screen = Screen.FromHandle(fg);
-        var bounds = screen.Bounds;
+            if (!NativeMethods.IsWindowVisible(hWnd) || NativeMethods.IsIconic(hWnd))
+            {
+                return true;
+            }
 
-        bool isFullscreen = CoversBounds(winRect, bounds);
-        UpdateState(isFullscreen, isFullscreen ? bounds : null, isFullscreen ? $"{name} ({winRect.Left},{winRect.Top} {winRect.Width}x{winRect.Height})" : null);
+            NativeMethods.GetWindowThreadProcessId(hWnd, out uint pid);
+            if (pid == ownPid)
+            {
+                return true;
+            }
+
+            className.Clear();
+            NativeMethods.GetClassName(hWnd, className, className.Capacity);
+            string name = className.ToString();
+            if (IsShellOrDesktopClass(name))
+            {
+                return true;
+            }
+
+            // Ignore cloaked UWP/virtual-desktop windows
+            if (NativeMethods.DwmGetWindowAttribute(hWnd, NativeMethods.DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+            {
+                return true;
+            }
+
+            long exStyle = NativeMethods.GetWindowLongPtr(hWnd, NativeMethods.GWL_EXSTYLE).ToInt64();
+            if ((exStyle & (NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE)) != 0)
+            {
+                return true;
+            }
+
+            // Ignore translucent layered overlays that don't actually hide the desktop
+            if ((exStyle & NativeMethods.WS_EX_LAYERED) != 0 &&
+                NativeMethods.GetLayeredWindowAttributes(hWnd, out _, out byte alpha, out uint flags) &&
+                (flags & NativeMethods.LWA_ALPHA) != 0 &&
+                alpha < 240)
+            {
+                return true;
+            }
+
+            NativeMethods.RECT rect;
+            if (NativeMethods.DwmGetWindowAttribute(hWnd, NativeMethods.DWMWA_EXTENDED_FRAME_BOUNDS, out rect, Marshal.SizeOf<NativeMethods.RECT>()) != 0)
+            {
+                if (!NativeMethods.GetWindowRect(hWnd, out rect))
+                {
+                    return true;
+                }
+            }
+
+            var winRect = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+            if (winRect.Width <= 0 || winRect.Height <= 0)
+            {
+                return true;
+            }
+
+            long style = NativeMethods.GetWindowLongPtr(hWnd, NativeMethods.GWL_STYLE).ToInt64();
+            bool isZoomed = NativeMethods.IsZoomed(hWnd);
+
+            foreach (var screen in screens)
+            {
+                if (IsTrueFullscreenWindow(style, winRect, screen.Bounds))
+                {
+                    hasTrueFullscreen = true;
+                    if (coveredScreens.Add(screen.Bounds))
+                    {
+                        details.Add($"TRUE-FS {name} ({winRect.Left},{winRect.Top} {winRect.Width}x{winRect.Height}) on {screen.DeviceName}");
+                    }
+                }
+                else if (CoversMonitorArea(winRect, screen.Bounds, screen.WorkingArea, isZoomed))
+                {
+                    if (coveredScreens.Add(screen.Bounds))
+                    {
+                        details.Add($"COVERED {name} ({winRect.Left},{winRect.Top} {winRect.Width}x{winRect.Height}) on {screen.DeviceName}");
+                    }
+                }
+            }
+
+            // Stop early once we found true fullscreen AND every monitor is already accounted for
+            return !(hasTrueFullscreen && coveredScreens.Count >= screens.Length);
+        }, IntPtr.Zero);
+
+        UpdateState(hasTrueFullscreen, coveredScreens, details.Count > 0 ? string.Join("; ", details) : null);
     }
 
-    private void UpdateState(bool isFullscreen, Rectangle? coveredBounds, string? detail)
+    private void UpdateState(bool hasTrueFullscreen, HashSet<Rectangle> coveredScreens, string? detail)
     {
-        if (isFullscreen != _lastFullscreenState || coveredBounds != _lastCoveredScreenBounds)
+        bool anyCovered = hasTrueFullscreen || coveredScreens.Count > 0;
+        bool screensChanged = !_lastCoveredScreens.SetEquals(coveredScreens);
+
+        if (anyCovered != _lastFullscreenState || hasTrueFullscreen != _lastHasTrueFullscreen || screensChanged)
         {
-            _lastFullscreenState = isFullscreen;
-            _lastCoveredScreenBounds = coveredBounds;
-            if (isFullscreen && detail != null)
+            _lastFullscreenState = anyCovered;
+            _lastHasTrueFullscreen = hasTrueFullscreen;
+            _lastCoveredScreens = coveredScreens;
+
+            if (anyCovered && detail != null)
             {
-                Log($"Fullscreen active: {detail} on screen {coveredBounds}");
+                Log($"Occlusion active (TrueFS={hasTrueFullscreen}): {detail}");
             }
-            FullscreenStateChanged?.Invoke(isFullscreen);
+
+            FullscreenStateChanged?.Invoke(anyCovered);
         }
     }
 }

@@ -1,8 +1,12 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -32,6 +36,7 @@ public class WallpaperWindow : IDisposable
     private IntPtr _cachedHandle;
 
     public Rectangle ScreenBounds { get; }
+    public IReadOnlyList<Rectangle> DuplicateViewports { get; }
 
     public IntPtr Handle =>
         (!_isDisposed && !_form.IsDisposed && !_form.Disposing && _form.IsHandleCreated)
@@ -133,11 +138,12 @@ public class WallpaperWindow : IDisposable
         }
     }
 
-    public WallpaperWindow(IntPtr parentHwnd, IntPtr insertAfterHwnd, int x, int y, int width, int height)
+    public WallpaperWindow(IntPtr parentHwnd, IntPtr insertAfterHwnd, int x, int y, int width, int height, IReadOnlyList<Rectangle>? duplicateViewports = null)
     {
         _instanceId = Interlocked.Increment(ref _nextInstanceId);
         ScreenBounds = new Rectangle(x, y, width, height);
-        Log($"Creating WallpaperWindow #{_instanceId} at ({x},{y} {width}x{height}) for parent 0x{parentHwnd.ToInt64():X}");
+        DuplicateViewports = duplicateViewports ?? Array.Empty<Rectangle>();
+        Log($"Creating WallpaperWindow #{_instanceId} at ({x},{y} {width}x{height}) for parent 0x{parentHwnd.ToInt64():X} (DuplicateViewports={DuplicateViewports.Count})");
 
         _form = new TransparentForm
         {
@@ -300,7 +306,10 @@ public class WallpaperWindow : IDisposable
             };
 
             _isInitialized = true;
-            Log($"WebView2 #{_instanceId} initialized successfully.");
+            uint browserPid = _webView.CoreWebView2.BrowserProcessId;
+            Log($"WebView2 #{_instanceId} initialized successfully (BrowserPid={browserPid}).");
+            LowerWebViewProcessTreePriority(browserPid);
+            _ = Task.Delay(1500).ContinueWith(_ => LowerWebViewProcessTreePriority(browserPid));
 
             if (!string.IsNullOrEmpty(_currentVideoPath))
             {
@@ -315,6 +324,72 @@ public class WallpaperWindow : IDisposable
         {
             Log($"InitializeWebViewAsync #{_instanceId} exception: {ex.Message}");
         }
+    }
+
+    internal static int LowerWebViewProcessTreePriority(uint browserPid)
+    {
+        if (browserPid == 0) return 0;
+        int lowered = 0;
+        try
+        {
+            var pids = new HashSet<uint> { browserPid };
+            var parentMap = new List<(uint Pid, uint ParentPid)>();
+
+            IntPtr snap = NativeMethods.CreateToolhelp32Snapshot(NativeMethods.TH32CS_SNAPPROCESS, 0);
+            if (snap != IntPtr.Zero && snap != new IntPtr(-1))
+            {
+                try
+                {
+                    var pe = new NativeMethods.PROCESSENTRY32 { dwSize = (uint)Marshal.SizeOf<NativeMethods.PROCESSENTRY32>() };
+                    if (NativeMethods.Process32First(snap, ref pe))
+                    {
+                        do
+                        {
+                            parentMap.Add((pe.th32ProcessID, pe.th32ParentProcessID));
+                        } while (NativeMethods.Process32Next(snap, ref pe));
+                    }
+                }
+                finally
+                {
+                    NativeMethods.CloseHandle(snap);
+                }
+            }
+
+            bool added;
+            do
+            {
+                added = false;
+                foreach (var (pid, ppid) in parentMap)
+                {
+                    if (pids.Contains(ppid) && pids.Add(pid))
+                    {
+                        added = true;
+                    }
+                }
+            } while (added);
+
+            foreach (uint pid in pids)
+            {
+                try
+                {
+                    using var proc = Process.GetProcessById((int)pid);
+                    if (proc.PriorityClass != ProcessPriorityClass.BelowNormal &&
+                        proc.PriorityClass != ProcessPriorityClass.Idle)
+                    {
+                        proc.PriorityClass = ProcessPriorityClass.BelowNormal;
+                        lowered++;
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+
+        if (lowered > 0)
+        {
+            Log($"Lowered WebView2 process tree priority to BelowNormal for {lowered} process(es) under BrowserPid={browserPid}.");
+        }
+        return lowered;
     }
 
     internal static string BuildVideoUrl(string hostName, string fileName)
@@ -372,6 +447,7 @@ public class WallpaperWindow : IDisposable
     width: 100%;
     height: 100%;
     pointer-events: none;
+    display: none;
     opacity: 0;
     z-index: 2;
   }}
@@ -406,12 +482,18 @@ public class WallpaperWindow : IDisposable
       clearHideTimer();
       if (!desiredPlay) return;
       c.style.opacity = '0';
+      c.style.display = 'none';
+      if (c.width > 1 || c.height > 1) {{
+        c.width = 1;
+        c.height = 1;
+      }}
     }}
 
     function drawCurrentFrame() {{
       if (!ctx || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return false;
       const cw = window.innerWidth || 1920;
       const ch = window.innerHeight || 1080;
+      c.style.display = 'block';
       if (c.width !== cw || c.height !== ch) {{
         c.width = cw;
         c.height = ch;
@@ -505,8 +587,10 @@ public class WallpaperWindow : IDisposable
         return;
       }}
       if (Math.abs(v.currentTime - lastTime) < 0.001) {{
-        stalledTicks++;
-        if (stalledTicks >= 2) {{
+        if (!v.seeking) stalledTicks++;
+        if (stalledTicks === 2) {{
+          v.play().catch(() => {{}});
+        }} else if (stalledTicks >= 4) {{
           stalledTicks = 0;
           const dur = v.duration && isFinite(v.duration) && v.duration > 0 ? v.duration : 10;
           v.currentTime = (v.currentTime + 0.04) % dur;
@@ -522,6 +606,316 @@ public class WallpaperWindow : IDisposable
     v.volume = {volumeStr};
     if (desiredPlay) {{
       v.play().catch(() => {{}});
+    }}
+    postMsg('__EXA_READY__');
+  </script>
+</body>
+</html>";
+    }
+
+    internal static string BuildDuplicatePlayerHtml(
+        string videoUrl,
+        string stretchMode,
+        bool isMuted,
+        double volume,
+        bool shouldPlay,
+        Rectangle virtualBounds,
+        IReadOnlyList<Rectangle> monitorBounds)
+    {
+        string fitMode = stretchMode switch
+        {
+            "Uniform" => "contain",
+            "Fill" => "fill",
+            _ => "cover"
+        };
+        string mutedAttr = isMuted ? "muted" : "";
+        string volumeStr = Math.Clamp(volume, 0.0, 1.0).ToString("0.00", CultureInfo.InvariantCulture);
+        string initialPlayAttr = shouldPlay ? "autoplay" : "";
+        string initialPlayJs = shouldPlay ? "true" : "false";
+
+        var vpJson = new StringBuilder("[");
+        for (int i = 0; i < monitorBounds.Count; i++)
+        {
+            if (i > 0) vpJson.Append(',');
+            var m = monitorBounds[i];
+            int rx = m.X - virtualBounds.X;
+            int ry = m.Y - virtualBounds.Y;
+            vpJson.Append($"{{x:{rx},y:{ry},w:{m.Width},h:{m.Height}}}");
+        }
+        vpJson.Append(']');
+
+        int totalW = Math.Max(1, virtualBounds.Width);
+        int totalH = Math.Max(1, virtualBounds.Height);
+
+        return $@"<!DOCTYPE html>
+<html>
+<head>
+<meta charset='utf-8'/>
+<style>
+  html, body {{
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    width: 100%;
+    height: 100%;
+    background-color: #000000;
+    pointer-events: none;
+    user-select: none;
+  }}
+  #bgvid {{
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 2px;
+    height: 2px;
+    opacity: 0.01;
+    pointer-events: none;
+  }}
+  #glCanvas {{
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    pointer-events: none;
+  }}
+</style>
+</head>
+<body>
+  <video id='bgvid' src='{videoUrl}' {initialPlayAttr} loop {mutedAttr} playsinline preload='auto'></video>
+  <canvas id='glCanvas' width='{totalW}' height='{totalH}'></canvas>
+  <script>
+    const v = document.getElementById('bgvid');
+    const c = document.getElementById('glCanvas');
+    const totalW = {totalW};
+    const totalH = {totalH};
+    const viewports = {vpJson};
+    let fitMode = '{fitMode}';
+    let desiredPlay = {initialPlayJs};
+    let lastTime = -1;
+    let stalledTicks = 0;
+    let rafToken = null;
+    let hasUploadedFrame = false;
+
+    function postMsg(msg) {{
+      if (window.chrome && window.chrome.webview) {{
+        window.chrome.webview.postMessage(msg);
+      }}
+    }}
+
+    const gl = c.getContext('webgl2', {{
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+      powerPreference: 'low-power'
+    }});
+    const ctx2d = gl ? null : c.getContext('2d', {{ alpha: false }});
+
+    let prog = null, tex = null, uPosScale = null, uUvScale = null;
+    if (gl) {{
+      const vs = gl.createShader(gl.VERTEX_SHADER);
+      gl.shaderSource(vs, '#version 300 es\nin vec2 p; uniform vec2 uPosScale; uniform vec2 uUvScale; out vec2 uv; void main(){{ vec2 rawUv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); uv = (rawUv - 0.5) * uUvScale + 0.5; gl_Position = vec4(p * uPosScale, 0.0, 1.0); }}');
+      gl.compileShader(vs);
+      const fs = gl.createShader(gl.FRAGMENT_SHADER);
+      gl.shaderSource(fs, '#version 300 es\nprecision mediump float; uniform sampler2D t; in vec2 uv; out vec4 o; void main(){{ o = texture(t, uv); }}');
+      gl.compileShader(fs);
+      prog = gl.createProgram();
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      gl.useProgram(prog);
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+      const loc = gl.getAttribLocation(prog, 'p');
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+      uPosScale = gl.getUniformLocation(prog, 'uPosScale');
+      uUvScale = gl.getUniformLocation(prog, 'uUvScale');
+      tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.clearColor(0, 0, 0, 1);
+    }}
+
+    function renderFrame(uploadVideo) {{
+      if (v.readyState < 2 || !v.videoWidth || !v.videoHeight) return false;
+      const vw = v.videoWidth;
+      const vh = v.videoHeight;
+      const va = vw / vh;
+
+      if (gl && prog && tex) {{
+        if (uploadVideo || !hasUploadedFrame) {{
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v);
+          hasUploadedFrame = true;
+        }}
+        gl.enable(gl.SCISSOR_TEST);
+        for (let i = 0; i < viewports.length; i++) {{
+          const vp = viewports[i];
+          const glY = totalH - (vp.y + vp.h);
+          const ca = vp.w / vp.h;
+          let px = 1.0, py = 1.0, ux = 1.0, uy = 1.0;
+          if (fitMode === 'cover') {{
+            if (va > ca) ux = ca / va;
+            else uy = va / ca;
+          }} else if (fitMode === 'contain') {{
+            if (va > ca) py = ca / va;
+            else px = va / ca;
+          }}
+          gl.scissor(vp.x, glY, vp.w, vp.h);
+          if (fitMode === 'contain') gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.viewport(vp.x, glY, vp.w, vp.h);
+          gl.uniform2f(uPosScale, px, py);
+          gl.uniform2f(uUvScale, ux, uy);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        }}
+        gl.disable(gl.SCISSOR_TEST);
+        return true;
+      }}
+
+      if (ctx2d) {{
+        for (let i = 0; i < viewports.length; i++) {{
+          const vp = viewports[i];
+          ctx2d.save();
+          ctx2d.beginPath();
+          ctx2d.rect(vp.x, vp.y, vp.w, vp.h);
+          ctx2d.clip();
+          let dx = vp.x, dy = vp.y, dw = vp.w, dh = vp.h;
+          if (fitMode !== 'fill') {{
+            const scale = fitMode === 'contain' ? Math.min(vp.w / vw, vp.h / vh) : Math.max(vp.w / vw, vp.h / vh);
+            dw = vw * scale;
+            dh = vh * scale;
+            dx = vp.x + (vp.w - dw) * 0.5;
+            dy = vp.y + (vp.h - dh) * 0.5;
+            if (fitMode === 'contain') {{
+              ctx2d.fillStyle = '#000000';
+              ctx2d.fillRect(vp.x, vp.y, vp.w, vp.h);
+            }}
+          }}
+          ctx2d.drawImage(v, dx, dy, dw, dh);
+          ctx2d.restore();
+        }}
+        return true;
+      }}
+      return false;
+    }}
+
+    function scheduleNextFrame() {{
+      if (!desiredPlay) return;
+      if (typeof v.requestVideoFrameCallback === 'function') {{
+        rafToken = v.requestVideoFrameCallback(() => {{
+          rafToken = null;
+          if (!desiredPlay) return;
+          renderFrame(true);
+          scheduleNextFrame();
+        }});
+      }} else {{
+        rafToken = requestAnimationFrame(() => {{
+          rafToken = null;
+          if (!desiredPlay) return;
+          renderFrame(true);
+          scheduleNextFrame();
+        }});
+      }}
+    }}
+
+    function cancelFrameLoop() {{
+      if (rafToken !== null) {{
+        if (typeof v.cancelVideoFrameCallback === 'function') {{
+          try {{ v.cancelVideoFrameCallback(rafToken); }} catch {{}}
+        }} else {{
+          cancelAnimationFrame(rafToken);
+        }}
+        rafToken = null;
+      }}
+    }}
+
+    window.__exaPause = () => {{
+      desiredPlay = false;
+      stalledTicks = 0;
+      cancelFrameLoop();
+      renderFrame(true);
+      if (!v.paused) v.pause();
+    }};
+
+    window.__exaPlay = () => {{
+      desiredPlay = true;
+      stalledTicks = 0;
+      if (v.paused) {{
+        v.play().then(() => {{
+          renderFrame(true);
+          scheduleNextFrame();
+        }}).catch(() => {{}});
+      }} else {{
+        if (rafToken === null) scheduleNextFrame();
+      }}
+    }};
+
+    window.__exaSync = (opts) => {{
+      if (typeof opts.muted === 'boolean') v.muted = opts.muted;
+      if (typeof opts.volume === 'number') v.volume = opts.volume;
+      if (typeof opts.fit === 'string') {{
+        fitMode = opts.fit;
+        renderFrame(false);
+      }}
+      if (typeof opts.play === 'boolean') {{
+        if (opts.play) window.__exaPlay();
+        else window.__exaPause();
+      }}
+    }};
+
+    v.onplay = () => {{
+      if (desiredPlay && rafToken === null) scheduleNextFrame();
+      postMsg('Video started playing (single-decoder duplicate)');
+    }};
+    v.onerror = () => postMsg('Video error: ' + (v.error ? v.error.message : 'unknown'));
+    v.onloadeddata = () => {{
+      renderFrame(true);
+      if (!desiredPlay) {{
+        window.__exaPause();
+      }} else if (rafToken === null) {{
+        scheduleNextFrame();
+      }}
+    }};
+
+    setInterval(() => {{
+      if (!desiredPlay || v.readyState < 2) {{
+        stalledTicks = 0;
+        lastTime = v.currentTime;
+        return;
+      }}
+      if (v.paused) {{
+        v.play().catch(() => {{}});
+        stalledTicks = 0;
+        return;
+      }}
+      if (Math.abs(v.currentTime - lastTime) < 0.001) {{
+        if (!v.seeking) stalledTicks++;
+        if (stalledTicks === 2) {{
+          v.play().catch(() => {{}});
+        }} else if (stalledTicks >= 4) {{
+          stalledTicks = 0;
+          const dur = v.duration && isFinite(v.duration) && v.duration > 0 ? v.duration : 10;
+          v.currentTime = (v.currentTime + 0.04) % dur;
+          v.play().catch(() => {{}});
+          postMsg('Recovered stalled video playback');
+        }}
+      }} else {{
+        stalledTicks = 0;
+        lastTime = v.currentTime;
+      }}
+    }}, 1000);
+
+    v.volume = {volumeStr};
+    if (desiredPlay) {{
+      v.play().catch(() => {{}});
+      scheduleNextFrame();
     }}
     postMsg('__EXA_READY__');
   </script>
@@ -569,7 +963,9 @@ public class WallpaperWindow : IDisposable
         }
 
         string videoUrl = BuildVideoUrl(hostName, fileName);
-        string html = BuildPlayerHtml(videoUrl, _stretchMode, _isMuted, _volume, _shouldPlay);
+        string html = DuplicateViewports.Count >= 2
+            ? BuildDuplicatePlayerHtml(videoUrl, _stretchMode, _isMuted, _volume, _shouldPlay, ScreenBounds, DuplicateViewports)
+            : BuildPlayerHtml(videoUrl, _stretchMode, _isMuted, _volume, _shouldPlay);
 
         _isDomReady = false;
         _webView.NavigateToString(html);

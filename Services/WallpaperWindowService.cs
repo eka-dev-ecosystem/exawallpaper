@@ -154,7 +154,7 @@ public class WallpaperWindowService
         }
     }
 
-    public WallpaperWindow CreateWallpaper(int x, int y, int width, int height)
+    public WallpaperWindow CreateWallpaper(int x, int y, int width, int height, System.Collections.Generic.IReadOnlyList<System.Drawing.Rectangle>? duplicateViewports = null)
     {
         _recoveryPending = false;
         LocateDesktopLayers(out _desktopParent, out _insertAfter, out _workerW);
@@ -175,7 +175,7 @@ public class WallpaperWindowService
             }
         }
 
-        var win = new WallpaperWindow(_desktopParent, initialInsertAfter, x, y, width, height);
+        var win = new WallpaperWindow(_desktopParent, initialInsertAfter, x, y, width, height, duplicateViewports);
 
         lock (_handleLock)
         {
